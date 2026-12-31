@@ -257,7 +257,6 @@ try {
       targetRunId: runId,
     });
     assert.equal(delivered, true);
-    continuations.markCompleted(claimedCont.id);
 
     // Round 2
     writeFileSync(join(repoDir, "src", "mod.ts"), "export const x = 2;\n", "utf8");
@@ -271,6 +270,7 @@ try {
       changedFiles: snap2.files,
       message: "R9 round 2",
       producer: { runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execSha },
+      continuationBinding: { continuationId: claimedCont.id, feedbackId: claimedCont.reviewId, workSessionId: session.id, producerRunId: runId, expectedStatus: "dispatched" },
     });
     const claim2 = claims.claim({ principalRole: "reviewer", authenticatedPrincipalId: "rev-r9", connectionContext: reviewerConn });
     assert.equal(claim2.ok, true);

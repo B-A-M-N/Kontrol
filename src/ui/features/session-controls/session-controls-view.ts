@@ -34,6 +34,7 @@ const HANDOFF_STATE_LABELS: Record<NonNullable<WorkSessionViewState["handoffTran
   retry_safe: "Safe to retry",
   reconciliation_required: "Reconciliation required",
   blocked: "Blocked",
+  aborted: "Transfer aborted (source unfrozen)",
 };
 
 export function renderSessionControls(container: HTMLElement, view: WorkSessionViewState): void {

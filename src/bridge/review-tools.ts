@@ -36,7 +36,14 @@ import { createWebUiSafeSubmissionProjection } from "../review-browser/webui-clo
 import { REVIEWER_TOOL_ZOD_SCHEMAS } from "../reviewer-invocation/catalog-descriptor.js";
 import { createInvocationInspectionService } from "../reviewer-invocation/inspection-service.js";
 import { prepareWorkSessionHandoff, type PreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
-import { WorkflowError } from "../review-workflow.js";
+import { buildContextTransferPacket } from "../work-session-handoff/context-transfer.js";
+import { WorkflowError, type PreparedOriginTransfer } from "../review-workflow.js";
+import { authorizeMcpOriginForSession } from "../mcp-origin/origin-authority.js";
+import { createMcpOriginStore } from "../mcp-origin/origin-store.js";
+import { createOriginReturnInboxStore } from "../mcp-origin/return-inbox-store.js";
+import { isMigrationConflictBlocked } from "../mcp-origin/migration-conflicts.js";
+import { implementationReportSchema } from "../mission/implementation-report.js";
+import { randomUUID } from "node:crypto";
 
 function hasClaimedReviewSubmissionAccess(config: BridgeConfig, sessionId: string, submissionId: string): boolean {
   if (!isReviewer(config.principalRole)) return false;
@@ -84,8 +91,12 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       description: "Capture workspace changes against the session checkpoint and submit the backend-neutral snapshot identity plus structured file metadata for human review. Git is optional; the presentation patch is not a path protocol. After calling this, call await_review_feedback immediately; do not poll except as recovery.",
       inputSchema: {
         sessionId: z.string().describe("Work session ID from start_work_session."),
-        message: z.string().optional().describe("Note to the reviewer."),
-        continuationId: z.string().optional().describe("Continuation ID returned by await_review_feedback or acknowledge_participant_continuation; completed only after this submission is persisted."),
+        message: z.string().optional().describe("Note to the reviewer (or canonical structured implementation report text)."),
+        implementationReport: implementationReportSchema.optional().describe("Optional typed full implementation report bound to this submission, snapshot, review epoch, and producer."),
+        continuationId: z.string().optional().describe("Continuation ID returned by await_review_feedback, claim_review_work, or acknowledge_participant_continuation; completed only after this submission is persisted."),
+        originId: z.string().min(1).optional().describe("Server-issued originId for externally submitting MCP agents."),
+        originResumeToken: z.string().min(1).optional().describe("Host-held origin resume credential (prefer x-kontrol-origin-resume-token header when supported)."),
+        claimGeneration: z.number().int().min(1).optional().describe("Active editing-lease claimGeneration from claim_review_work (required for reviewed MCP client revisions)."),
         assignmentId: z.string().min(1).optional().describe("Exact participant assignment ID from ParticipantExecutionEnvelope (enforced for federated participants)."),
         executionGeneration: z.number().int().min(1).optional().describe("Exact participant execution generation from ParticipantExecutionEnvelope (fences stale generations)."),
         workerIdentity: z.object({
@@ -96,12 +107,32 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         }).optional().describe("Optional client-declared worker harness/provider/model for externally initiated coding sessions (ignored/rejected on managed ACP worker sessions)."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
-      outputSchema: { submissionId: z.string(), status: z.string(), files: z.array(z.object({ path: z.string(), previousPath: z.string().optional(), type: z.string().optional(), operation: z.string().optional(), additions: z.number(), removals: z.number() })), fileCount: z.number(), additions: z.number(), removals: z.number(), diffSha256: z.string().optional(), reviewEpoch: z.number(), snapshotKind: z.enum(["git", "filesystem"]).optional(), snapshotRef: z.string().optional(), housekeepingWarnings: z.array(z.string()).optional(), coverage: z.object({ status: z.enum(["complete", "incomplete", "unknown"]), backend: z.enum(["git", "filesystem", "unknown"]), uncoveredPaths: z.array(z.string()), reasons: z.array(z.string()), assessedAt: z.string(), errorCode: z.string().optional() }).optional() },
+      outputSchema: {
+        submissionId: z.string(),
+        status: z.string(),
+        deliveryState: z.enum(["awaiting_review", "queued", "delivered", "claimed", "blocked"]).optional(),
+        handoffId: z.string().optional(),
+        handoffStatus: z.string().optional(),
+        authorOriginId: z.string().optional(),
+        authorLabel: z.string().optional(),
+        identityAssurance: z.string().optional(),
+        reportSha256: z.string().optional(),
+        files: z.array(z.object({ path: z.string(), previousPath: z.string().optional(), type: z.string().optional(), operation: z.string().optional(), additions: z.number(), removals: z.number() })),
+        fileCount: z.number(),
+        additions: z.number(),
+        removals: z.number(),
+        diffSha256: z.string().optional(),
+        reviewEpoch: z.number(),
+        snapshotKind: z.enum(["git", "filesystem"]).optional(),
+        snapshotRef: z.string().optional(),
+        housekeepingWarnings: z.array(z.string()).optional(),
+        coverage: z.object({ status: z.enum(["complete", "incomplete", "unknown"]), backend: z.enum(["git", "filesystem", "unknown"]), uncoveredPaths: z.array(z.string()), reasons: z.array(z.string()), assessedAt: z.string(), errorCode: z.string().optional() }).optional(),
+      },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, message, continuationId, assignmentId, executionGeneration, workerIdentity }) => {
+    async ({ sessionId, message, implementationReport, continuationId, originId, originResumeToken, claimGeneration, assignmentId, executionGeneration, workerIdentity }) => {
       // ROLE CHECK: submit_for_review is for the worker (coding agent) or an
       // ordinary client (including an authenticated federated participant with
       // effective task:execute capability and an active assignment on sessionId).
@@ -147,6 +178,17 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       // submit a different session for review.
       const bind = assertWorkerSessionBinding(config, sessionId);
       if (bind) return bind;
+
+      // P0-2: Authorize the exact submitting MCP origin BEFORE reading
+      // workspace changes or performing any side effects.
+      const originAuth = authorizeMcpOriginForSession(config, sessionId, { originId, originResumeToken });
+      if (!originAuth.ok) {
+        return retryableMutationValidationResult({
+          content: [{ type: "text" as const, text: `${originAuth.code}: ${originAuth.message}` }],
+          structuredContent: { ok: false, code: originAuth.code, error: originAuth.message },
+          isError: true,
+        });
+      }
 
       // P1 #3: enforce the reviewer's allowedNextActions on resubmission. A
       // reviewer that omitted "resubmit" cannot be bypassed by the worker
@@ -232,9 +274,12 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
               isError: true,
             };
           }
+          const originClaimOwner = originAuth.enforced && claimGeneration !== undefined
+            ? `origin:${originAuth.origin.id}:g${originAuth.origin.bindingGeneration}:c${claimGeneration}`
+            : undefined;
           const expectedOwner = activeParticipantClaim
             ? `participant:${activeParticipantClaim.participantId}`
-            : (connectionWaiterOwners.get(boundCont.id) ?? workerAttemptOwner);
+            : (originClaimOwner ?? connectionWaiterOwners.get(boundCont.id) ?? workerAttemptOwner);
           continuationBinding = {
             continuationId: boundCont.id,
             feedbackId: boundCont.reviewId,
@@ -299,10 +344,21 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
             ...(producerClaim ? { producer: producerClaim } : {}),
             ...(workerIdentity ? { clientWorkerIdentity: workerIdentity } : {}),
             ...(continuationBinding ? { continuationBinding } : {}),
+            ...(originAuth.enforced ? {
+              originBinding: {
+                originId: originAuth.origin.id,
+                originGeneration: originAuth.origin.bindingGeneration,
+                ...(claimGeneration !== undefined ? { claimGeneration } : {}),
+              },
+            } : {}),
+            ...(implementationReport ? { implementationReport: implementationReport as unknown as Record<string, unknown> } : {}),
           });
         } catch (error) {
           if (error instanceof Error && "code" in error && "httpStatus" in error) {
-            return { content: [{ type: "text", text: error.message }], isError: true };
+            return retryableMutationValidationResult({
+              content: [{ type: "text" as const, text: error.message }],
+              isError: true,
+            });
           }
           throw error;
         }
@@ -367,22 +423,33 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           submissionNumber: submitted.submissionNumber,
         };
         const correlatedRun = config.agentRegistry.getRunByWorkSessionId(sessionId);
-        const routedReview = config.reviewRoutes?.getRouteBySession(sessionId)?.status === "active";
+        // P0-1 #4: Suppress inline review card ONLY when an active non-supervisor
+        // review-loop handoff actually committed (never downgrade required WebUI
+        // sessions to an inline card).
+        const committedHandoffSuppressesCard = Boolean(submitted.handoffId)
+          || session.requiredReviewTarget === "webui";
 
         // review-workflow.submitForReview already emitted the canonical
         // review.submitted event with file stats. Do not emit a duplicate.
 
         return {
-          content: [{ type: "text" as const, text: `Submitted #${submission.submissionNumber}: ${review.summary.files} file(s), +${review.summary.additions} -${review.summary.removals}. Status: awaiting_review.${housekeepingWarnings.length ? ` Housekeeping warning: ${housekeepingWarnings.join("; ")}` : ""}` }],
+          content: [{ type: "text" as const, text: `Submitted #${submission.submissionNumber}: ${review.summary.files} file(s), +${review.summary.additions} -${review.summary.removals}. Status: awaiting_review (${submitted.deliveryState ?? "awaiting_review"}).${submitted.handoffId ? ` Handoff ${submitted.handoffId} (${submitted.handoffStatus ?? "queued"}).` : ""}${housekeepingWarnings.length ? ` Housekeeping warning: ${housekeepingWarnings.join("; ")}` : ""}` }],
           structuredContent: {
             submissionId: submission.id,
             sessionId,
             submissionNumber: submission.submissionNumber,
             reviewEpoch: submitted.reviewEpoch,
-          status: "awaiting_review",
-          snapshotKind: review.snapshotKind,
-          snapshotRef: review.snapshotRef,
-          diffSha256: submitted.diffSha256,
+            status: "awaiting_review",
+            deliveryState: submitted.deliveryState ?? "awaiting_review",
+            ...(submitted.handoffId ? { handoffId: submitted.handoffId } : {}),
+            ...(submitted.handoffStatus ? { handoffStatus: submitted.handoffStatus } : {}),
+            ...(submitted.authorOriginId ? { authorOriginId: submitted.authorOriginId } : {}),
+            ...(submitted.authorLabel ? { authorLabel: submitted.authorLabel } : {}),
+            ...(submitted.identityAssurance ? { identityAssurance: submitted.identityAssurance } : {}),
+            ...(submitted.reportSha256 ? { reportSha256: submitted.reportSha256 } : {}),
+            snapshotKind: review.snapshotKind,
+            snapshotRef: review.snapshotRef,
+            diffSha256: submitted.diffSha256,
             patch: review.patch,
             files: review.files,
             fileCount: review.summary.files,
@@ -394,13 +461,13 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
               ? { status: submitted.coverage!.status, backend: submitted.coverage!.backend, uncoveredPaths: submitted.coverage!.uncoveredPaths, reasons: submitted.coverage!.reasons, assessedAt: submitted.coverage!.assessedAt, errorCode: submitted.coverage!.errorCode }
               : undefined,
           } satisfies ReviewSubmissionDTO,
-          ...(routedReview ? {} : { _meta: {
+          ...(committedHandoffSuppressesCard ? {} : { _meta: {
             tool: "submit_for_review",
             card: {
               tool: "submit_for_review",
               workspaceId: session.workspaceSessionId,
               status: "awaiting_review",
-              summary: { ...review.summary, submissionId: submission.id, sessionId, submissionNumber: submission.submissionNumber, runId: correlatedRun?.runId, message: message ?? review.result, diffSha256: submitted.diffSha256, reviewEpoch: submitted.reviewEpoch, coverage: submitted.coverage?.status !== "complete" ? { status: submitted.coverage!.status, backend: submitted.coverage!.backend, uncoveredPaths: submitted.coverage!.uncoveredPaths, reasons: submitted.coverage!.reasons, assessedAt: submitted.coverage!.assessedAt, errorCode: submitted.coverage!.errorCode } : undefined },
+              summary: { ...review.summary, submissionId: submission.id, sessionId, submissionNumber: submission.submissionNumber, runId: correlatedRun?.runId, message: message ?? review.result, diffSha256: submitted.diffSha256, reviewEpoch: submitted.reviewEpoch, authorOriginId: submitted.authorOriginId, authorLabel: submitted.authorLabel, identityAssurance: submitted.identityAssurance, coverage: submitted.coverage?.status !== "complete" ? { status: submitted.coverage!.status, backend: submitted.coverage!.backend, uncoveredPaths: submitted.coverage!.uncoveredPaths, reasons: submitted.coverage!.reasons, assessedAt: submitted.coverage!.assessedAt, errorCode: submitted.coverage!.errorCode } : undefined },
               files: review.files,
               payload: { patch: review.patch },
             },
@@ -683,16 +750,23 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         settlementCapability: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional().describe("Opaque capability included only in the exact browser-delivered review packet. Valid only for that delivery."),
         acceptIncompleteCoverage: z.boolean().optional().describe("Explicit reviewer acknowledgment that mutations the review checkpoint cannot represent (paths inside excluded/ignored trees, listed in the submission's coverage warning) were reviewed out-of-band. Required to approve a submission flagged with incomplete checkpoint coverage."),
         handoff: z.object({
-          toAgent: z.string().min(1).optional().describe("Destination registered agent name (role=agent) for the next continuation."),
-          toAgentId: z.string().min(1).optional().describe("Destination registered agent ID (role=agent) for the next continuation."),
+          toAgent: z.string().min(1).optional().describe("Destination registered ACP agent name (role=agent) for the next continuation."),
+          toAgentId: z.string().min(1).optional().describe("Destination registered ACP agent ID (role=agent) for the next continuation."),
+          invitationId: z.string().min(1).optional().describe("Exact accepted, unexpired owner transfer invitationId (from get_work_session_snapshot.originReturn.acceptedTransferInvitations)."),
+          toOriginId: z.string().min(1).optional().describe("Destination verified alternate MCP originId for explicit reviewer-authorized reassignment."),
+          expectedSourceGeneration: z.number().int().min(1).optional().describe("Required when transferring to an alternate MCP origin: exact active generation of the source origin."),
+          expectedDestinationGeneration: z.number().int().min(1).optional().describe("Required when transferring to an alternate MCP origin: exact active generation of the verified destination origin."),
           reason: z.string().optional().describe("Reason for handing off the session with this changes_requested verdict."),
-        }).optional().describe("Optional atomic worker reassignment to commit inside the same transaction as a changes_requested verdict, before the continuation is created or dispatched."),
+        }).optional().describe("Optional atomic worker/origin reassignment to commit inside the same transaction as a changes_requested verdict, before the continuation is created or dispatched. Default changes_requested returns to the submitting author."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: {
         status: z.string(),
         verdict: z.string(),
         submissionId: z.string().optional(),
+        originDeliveryId: z.string().optional(),
+        destinationOriginId: z.string().optional(),
+        destinationOriginGeneration: z.number().int().optional(),
         handoff: z.object({
           fromAgent: z.string().optional(),
           toAgent: z.string(),
@@ -746,8 +820,8 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       if (handoff && verdict !== "changes_requested") {
         return retryableFeedbackError("Atomic handoff inside provide_review_feedback is valid only with verdict 'changes_requested'.");
       }
-      if (handoff && !handoff.toAgent && !handoff.toAgentId) {
-        return retryableFeedbackError("Atomic handoff requires either handoff.toAgent or handoff.toAgentId.");
+      if (handoff && !handoff.toAgent && !handoff.toAgentId && !handoff.toOriginId) {
+        return retryableFeedbackError("Atomic handoff requires handoff.toAgent, handoff.toAgentId, or handoff.toOriginId.");
       }
       const isAutomated = isAutomatedWebUiReviewer(config, deliveryScopedClient);
       if (deliveryScopedClient && (!deliveryId || !submissionId || reviewEpoch === undefined || !diffSha256 || routeEpoch === undefined || !handoffId)) {
@@ -863,7 +937,203 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
             : reviewOwnerContextId(config);
         }
         let preparedHandoff: PreparedWorkSessionHandoff | undefined;
-        if (handoff) {
+        let preparedOriginTransfer: PreparedOriginTransfer | undefined;
+        if (handoff?.toOriginId) {
+          if (!config.db) {
+            return retryableFeedbackError("MCP origin transfer requires database backing.");
+          }
+          // Corrective Review 95884e88 Item 1: Recheck exact reassignment
+          // eligibility at commit (blocking delivery-scoped reviewers, exhausted
+          // round budgets, and unresolved migration conflicts).
+          if (deliveryScopedClient || !isReviewer(config.principalRole)) {
+            return retryableFeedbackError("Forbidden: delivery-scoped reviewers cannot reassign MCP origins; full authenticated reviewer authority is required.");
+          }
+          const routeForReassign = config.reviewRoutes?.getRouteBySession(sessionId);
+          if (routeForReassign && routeForReassign.admittedReviewRounds >= routeForReassign.maxReviewRounds) {
+            return retryableFeedbackError("Origin transfer denied: review round budget is exhausted.");
+          }
+          if (isMigrationConflictBlocked(config.db, { sessionId })) {
+            return retryableFeedbackError("Origin transfer denied: session has unresolved migration conflicts.");
+          }
+          if (handoff.expectedSourceGeneration === undefined) {
+            return retryableFeedbackError("Origin transfer requires expectedSourceGeneration.");
+          }
+          if (handoff.expectedDestinationGeneration === undefined) {
+            return retryableFeedbackError("Origin transfer requires expectedDestinationGeneration.");
+          }
+          const originStore = createMcpOriginStore(config.db);
+          const sourceOriginId = session.activeOriginId ?? session.authorOriginId;
+          const sourceOrigin = sourceOriginId ? originStore.getOrigin(sourceOriginId) : undefined;
+          if (!sourceOrigin || sourceOrigin.status !== "active") {
+            return retryableFeedbackError(`Cannot transfer MCP origin: active source origin for session ${sessionId} is missing or not active.`);
+          }
+          if (sourceOrigin.bindingGeneration !== handoff.expectedSourceGeneration) {
+            return retryableFeedbackError(`Origin transfer conflict: expected source generation ${handoff.expectedSourceGeneration}, current is ${sourceOrigin.bindingGeneration}.`);
+          }
+          const destOrigin = originStore.getOrigin(handoff.toOriginId);
+          if (!destOrigin || destOrigin.status !== "active") {
+            return retryableFeedbackError(`Destination MCP origin ${handoff.toOriginId} not found or not active.`);
+          }
+          if (destOrigin.id === sourceOrigin.id) {
+            return retryableFeedbackError(`Destination MCP origin ${handoff.toOriginId} is already the active origin.`);
+          }
+          if (destOrigin.bindingGeneration !== handoff.expectedDestinationGeneration) {
+            return retryableFeedbackError(`Origin transfer conflict: expected destination generation ${handoff.expectedDestinationGeneration}, current is ${destOrigin.bindingGeneration}.`);
+          }
+          // Corrective Review D + 95884e88 Item 1/4: NEVER accept an arbitrary
+          // same-workspace origin belonging to another session! Destination origin
+          // MUST be explicitly bound to THIS session via an accepted, unexpired
+          // owner transfer invitation (and match handoff.invitationId when supplied).
+          if (destOrigin.workSessionId !== sessionId) {
+            return retryableFeedbackError(`Destination MCP origin ${handoff.toOriginId} is not bound to work session ${sessionId}; issue and accept a transfer invitation first.`);
+          }
+          const acceptedInvitation = originStore.getAcceptedTransferInvitationForDestination({
+            workSessionId: sessionId,
+            fromOriginId: sourceOrigin.id,
+            fromOriginGeneration: sourceOrigin.bindingGeneration,
+            toOriginId: destOrigin.id,
+            toOriginGeneration: destOrigin.bindingGeneration,
+          });
+          if (!acceptedInvitation || (handoff.invitationId && acceptedInvitation.id !== handoff.invitationId)) {
+            return retryableFeedbackError(`Origin transfer requires an accepted, unexpired owner transfer invitation for destination origin ${destOrigin.id} (gen ${destOrigin.bindingGeneration}) on session ${sessionId}.`);
+          }
+          if (destOrigin.identityAssurance !== "verified_instance" && destOrigin.identityAssurance !== "verified_credential") {
+            return retryableFeedbackError(`Destination MCP origin ${handoff.toOriginId} lacks verified continuity assurance (${destOrigin.identityAssurance}).`);
+          }
+
+          // Corrective Review 95884e88 Item 4: Persist or reuse ONE durable
+          // `origin_transfer_intents` row keyed by `(workSessionId, sourceSubmissionId, invitationId)`
+          // so retries (including after server restart!) preserve the EXACT same
+          // `transferId` and freeze source mutations while writers/waiters quiesce.
+          const existingIntent = config.db.sqlite.prepare(`
+            select id, context_transfer_packet_json as packetJson, context_transfer_sha256 as packetSha
+              from origin_transfer_intents
+             where work_session_id = ?
+               and source_submission_id = ?
+               and invitation_id = ?
+               and state = 'quiescing_source'
+             limit 1
+          `).get(sessionId, targetSubmissionId, acceptedInvitation.id) as { id: string; packetJson: string; packetSha: string } | undefined;
+
+          const transferId = existingIntent?.id ?? `tr_${randomUUID()}`;
+          const remainingRounds = routeForReassign
+            ? Math.max(0, routeForReassign.maxReviewRounds - routeForReassign.admittedReviewRounds)
+            : undefined;
+          let packetObj: Record<string, unknown>;
+          let packetSha: string;
+          if (existingIntent) {
+            packetObj = JSON.parse(existingIntent.packetJson) as Record<string, unknown>;
+            packetSha = existingIntent.packetSha;
+          } else {
+            const built = buildContextTransferPacket({
+              transferId,
+              sessionId,
+              sessionTitle: session.title,
+              session,
+              remainingRounds,
+              allowedTools: allowedNextActions,
+              workSessions: config.workSessions,
+              missionLedger: config.missionLedger,
+              reason: handoff.reason,
+            });
+            packetObj = built.packet as unknown as Record<string, unknown>;
+            packetSha = built.sha256;
+          }
+
+          // Check BOTH live waiters AND running child processes on this workspace!
+          const liveWaiters = config.liveWaiters ?? defaultLiveWaiters;
+          const waiterActive = liveWaiters.has(sessionId);
+          const runningWorkspaceProcesses = config.processSessions?.listRunningForWorkspace?.(session.workspaceSessionId)
+            ?.map((p) => p.sessionId) ?? [];
+
+          if (waiterActive || runningWorkspaceProcesses.length > 0) {
+            const nowIso = new Date().toISOString();
+            const actorPrincipal = livePrincipalId(config) ?? config.principalId ?? "reviewer";
+            if (!existingIntent) {
+              config.db.sqlite.prepare(`
+                insert into origin_transfer_intents (
+                  id, work_session_id, source_submission_id, invitation_id, client_mutation_id,
+                  from_origin_id, from_origin_generation, to_origin_id, to_origin_generation,
+                  state, reason, outstanding_processes_json,
+                  context_transfer_packet_json, context_transfer_sha256,
+                  created_by_principal_id, created_at, updated_at
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 'quiescing_source', ?, ?, ?, ?, ?, ?, ?)
+              `).run(
+                transferId,
+                sessionId,
+                targetSubmissionId,
+                acceptedInvitation.id,
+                clientMutationId ?? null,
+                sourceOrigin.id,
+                sourceOrigin.bindingGeneration,
+                destOrigin.id,
+                destOrigin.bindingGeneration,
+                handoff.reason ?? null,
+                JSON.stringify(runningWorkspaceProcesses),
+                JSON.stringify(packetObj),
+                packetSha,
+                actorPrincipal,
+                nowIso,
+                nowIso,
+              );
+              // Signal any parked live waiter immediately with session.handoff so it exits cleanly!
+              config.eventStore.appendEvent({
+                type: "session.handoff",
+                sessionId,
+                payload: {
+                  transferId,
+                  invitationId: acceptedInvitation.id,
+                  fromOriginId: sourceOrigin.id,
+                  fromOriginGeneration: sourceOrigin.bindingGeneration,
+                  toOriginId: destOrigin.id,
+                  toOriginGeneration: destOrigin.bindingGeneration,
+                  reason: handoff.reason,
+                  state: "quiescing_source",
+                },
+              });
+            } else {
+              config.db.sqlite.prepare(`
+                update origin_transfer_intents
+                   set outstanding_processes_json = ?, updated_at = ?
+                 where id = ?
+              `).run(JSON.stringify(runningWorkspaceProcesses), nowIso, transferId);
+            }
+            const detail = [
+              waiterActive ? "active live waiter" : undefined,
+              runningWorkspaceProcesses.length > 0 ? `${runningWorkspaceProcesses.length} running process(es): ${runningWorkspaceProcesses.join(", ")}` : undefined,
+            ].filter(Boolean).join(" and ");
+            config.eventStore.appendEvent({
+              type: "session.handoff.state",
+              sessionId,
+              payload: {
+                transferId,
+                fromOriginId: sourceOrigin.id,
+                fromOriginGeneration: sourceOrigin.bindingGeneration,
+                toOriginId: destOrigin.id,
+                toOriginGeneration: destOrigin.bindingGeneration,
+                invitationId: acceptedInvitation.id,
+                outstandingProcessIds: runningWorkspaceProcesses,
+                state: "quiescing_source",
+                detail: `Source origin ${sourceOrigin.id} mutations frozen; waiting for ${detail} to quiesce before committing transfer ${transferId}.`,
+              },
+            });
+            return retryableFeedbackError(`[transfer_parked_quiescence] transferId=${transferId}: Source origin ${sourceOrigin.id} mutations are frozen while waiting for ${detail} to quiesce. Retry with the same invitation after quiescence or call abort_origin_transfer_intent.`);
+          }
+
+          preparedOriginTransfer = {
+            transferId,
+            sessionId,
+            fromOriginId: sourceOrigin.id,
+            fromOriginGeneration: sourceOrigin.bindingGeneration,
+            toOriginId: destOrigin.id,
+            toOriginGeneration: destOrigin.bindingGeneration,
+            invitationId: acceptedInvitation.id,
+            expectedSubmissionId: targetSubmissionId,
+            reason: handoff.reason,
+            contextTransferPacket: packetObj,
+            contextTransferSha256: packetSha,
+          };
+        } else if (handoff) {
           const prep = await prepareWorkSessionHandoff(config, {
             sessionId,
             toAgent: handoff.toAgent,
@@ -900,6 +1170,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           ...(participantReviewerId ? { reviewerParticipantId: participantReviewerId } : {}),
           acceptIncompleteCoverage,
           ...(preparedHandoff ? { preparedHandoff } : {}),
+          ...(preparedOriginTransfer ? { preparedOriginTransfer } : {}),
           ...(deliveryId && config.db ? {
             onBeforeCommit: (committed) => {
               const committedResult = {
@@ -957,11 +1228,14 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         // (atomic with the feedback + continuation writes). Do NOT emit a duplicate.
 
         return {
-          content: [{ type: "text" as const, text: `Feedback recorded: ${verdict}. Session status: ${result.status}.${result.workerHandoff ? ` Atomic handoff to ${result.workerHandoff.toAgent} (${result.workerHandoff.status}).` : ""}` }],
+          content: [{ type: "text" as const, text: `Feedback recorded: ${verdict}. Session status: ${result.status}.${result.destinationOriginId ? ` Return delivery ${result.originDeliveryId} queued for origin ${result.destinationOriginId}.` : ""}${result.workerHandoff ? ` Atomic handoff to ${result.workerHandoff.toAgent} (${result.workerHandoff.status}).` : ""}` }],
           structuredContent: {
             status: result.status,
             verdict,
             submissionId: result.submissionId,
+            ...(result.originDeliveryId ? { originDeliveryId: result.originDeliveryId } : {}),
+            ...(result.destinationOriginId ? { destinationOriginId: result.destinationOriginId } : {}),
+            ...(result.destinationOriginGeneration !== undefined ? { destinationOriginGeneration: result.destinationOriginGeneration } : {}),
             ...(result.workerHandoff ? { handoff: result.workerHandoff } : {}),
           },
         };
@@ -1018,14 +1292,17 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
     "await_review_feedback",
     {
       title: "Await review feedback",
-      description: "Block (event-driven) until review feedback is provided for the latest submission. Subscribes before checking durable state, so no feedback is missed (idempotent re-entry via lastSeenFeedbackId). Times out after timeoutMs (default 5 min) — timeout means 'still pending', not failure. After submit_for_review, call this IMMEDIATELY; do NOT poll check_review_status. Use get_work_session or list_pending_reviews to resume later.",
+      description: "Read-only event-driven wait for review feedback on the latest submission. Subscribes before checking durable state so no feedback is missed. Accepts validated session-scoped afterSeq and/or lastSeenFeedbackId (returns resync_required if an anchor is missing from retained history). Does not claim or mutate work — call claim_review_work / acknowledge_review_work to claim an origin delivery, or resume_review_work after reconnect.",
       inputSchema: {
         sessionId: z.string().describe("Work session ID from start_work_session."),
+        afterSeq: z.number().int().min(0).optional().describe("Validated session-scoped event sequence cursor from a prior await_review_feedback."),
         lastSeenFeedbackId: z.string().optional().describe("If resuming after a prior await, pass the last feedback ID you saw to skip duplicates."),
+        originId: z.string().min(1).optional().describe("Server-issued originId for externally submitting MCP agents."),
+        originResumeToken: z.string().min(1).optional().describe("Host-held origin resume credential (prefer x-kontrol-origin-resume-token header when supported)."),
         timeoutMs: z.number().int().min(1000).max(900_000).optional().default(300_000).describe("Max wait in ms. Default 300000 (5 min). Max 900000 (15 min)."),
       },
       outputSchema: {
-        status: z.enum(["feedback_ready", "transferred", "timeout", "error"]),
+        status: z.enum(["feedback_ready", "transferred", "timeout", "resync_required", "error"]),
         sessionId: z.string(),
         nextSeq: z.number().int().optional().describe("Durable event seq cursor; pass as afterSeq on resume to skip already-seen feedback."),
         feedback: z.object({
@@ -1037,13 +1314,15 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           reviewerId: z.string().optional(),
           createdAt: z.string(),
           continuationId: z.string().optional(),
+          deliveryId: z.string().optional(),
+          deliveryStatus: z.string().optional(),
         }).optional(),
         message: z.string().optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: true },
     },
-    async ({ sessionId, lastSeenFeedbackId, timeoutMs }) => {
+    async ({ sessionId, afterSeq: requestedAfterSeq, lastSeenFeedbackId, originId, originResumeToken, timeoutMs }) => {
       // ROLE CHECK: await_review_feedback is for the worker (coding agent) or
       // an ordinary client, NOT a reviewer.
       if (!isWorkerOrClient(config.principalRole)) {
@@ -1054,7 +1333,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       if (!session) {
         return {
           content: [{ type: "text" as const, text: "Session not found. Call start_work_session first." }],
-          structuredContent: { status: "error", sessionId, message: "Session not found" },
+          structuredContent: { status: "error" as const, sessionId, message: "Session not found" },
           isError: true,
         };
       }
@@ -1064,25 +1343,97 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       const bind = assertWorkerSessionBinding(config, sessionId);
       if (bind) return bind;
 
+      // P0-2: Authorize exact submitting MCP origin BEFORE attaching a waiter
+      // or reading feedback.
+      const originAuth = authorizeMcpOriginForSession(config, sessionId, { originId, originResumeToken });
+      if (!originAuth.ok) {
+        return {
+          content: [{ type: "text" as const, text: `${originAuth.code}: ${originAuth.message}` }],
+          structuredContent: {
+            status: originAuth.code === "origin_transferred" ? ("transferred" as const) : ("error" as const),
+            sessionId,
+            message: `${originAuth.code}: ${originAuth.message}`,
+          },
+          isError: originAuth.code !== "origin_transferred",
+        };
+      }
+
+      // P0-5: Validate session-scoped cursor (`afterSeq`) and `lastSeenFeedbackId`
+      // strictly; never silently restart from 0 for an unknown anchor or history gap.
+      const sessionEvents = config.eventStore.getEventsForSession(sessionId);
+      const oldestSeq = sessionEvents.length > 0 ? sessionEvents[0]!.seq : 0;
+      const latestSeq = sessionEvents.length > 0 ? sessionEvents[sessionEvents.length - 1]!.seq : 0;
+
+      let anchorSeqFromFeedback: number | undefined;
+      const explicitAnchor = lastSeenFeedbackId?.trim() || undefined;
+      const effectiveAnchor = explicitAnchor ?? session.lastConsumedFeedbackId;
+      if (effectiveAnchor) {
+        const anchorEvent = sessionEvents.find(
+          (e) => String((e.payload as { feedbackId?: unknown }).feedbackId ?? e.id) === effectiveAnchor,
+        );
+        if (!anchorEvent) {
+          if (explicitAnchor) {
+            return {
+              content: [{ type: "text" as const, text: `resync_required: Unknown or compacted lastSeenFeedbackId "${explicitAnchor}" for session ${sessionId}. Call resume_review_work or get_work_session to resync.` }],
+              structuredContent: {
+                status: "resync_required" as const,
+                sessionId,
+                nextSeq: latestSeq,
+                message: `Unknown or compacted lastSeenFeedbackId "${explicitAnchor}"; call resume_review_work to resync.`,
+              },
+            };
+          }
+        } else {
+          anchorSeqFromFeedback = anchorEvent.seq;
+        }
+      }
+
+      if (requestedAfterSeq !== undefined) {
+        if (requestedAfterSeq > latestSeq && latestSeq > 0) {
+          return {
+            content: [{ type: "text" as const, text: `resync_required: afterSeq (${requestedAfterSeq}) exceeds session ${sessionId} latest cursor (${latestSeq}). Call resume_review_work to resync.` }],
+            structuredContent: {
+              status: "resync_required" as const,
+              sessionId,
+              nextSeq: latestSeq,
+              message: `afterSeq (${requestedAfterSeq}) exceeds latest session cursor (${latestSeq}); call resume_review_work to resync.`,
+            },
+          };
+        }
+        if (requestedAfterSeq > 0 && oldestSeq > 0 && requestedAfterSeq < oldestSeq - 1) {
+          return {
+            content: [{ type: "text" as const, text: `resync_required: afterSeq (${requestedAfterSeq}) predates retained history (${oldestSeq}). Call resume_review_work to resync.` }],
+            structuredContent: {
+              status: "resync_required" as const,
+              sessionId,
+              nextSeq: latestSeq,
+              message: `afterSeq (${requestedAfterSeq}) predates retained history (${oldestSeq}); call resume_review_work to resync.`,
+            },
+          };
+        }
+        if (explicitAnchor && anchorSeqFromFeedback !== undefined && requestedAfterSeq !== anchorSeqFromFeedback) {
+          return {
+            content: [{ type: "text" as const, text: `cursor_mismatch: afterSeq (${requestedAfterSeq}) disagrees with lastSeenFeedbackId "${explicitAnchor}" (seq ${anchorSeqFromFeedback}).` }],
+            structuredContent: {
+              status: "error" as const,
+              sessionId,
+              message: `afterSeq (${requestedAfterSeq}) disagrees with lastSeenFeedbackId "${explicitAnchor}" (seq ${anchorSeqFromFeedback}).`,
+            },
+            isError: true,
+          };
+        }
+      }
+
+      const afterSeq = requestedAfterSeq ?? anchorSeqFromFeedback ?? 0;
+
       // Register this call as a live waiter so the continuation dispatcher does
-      // not also spawn a duplicate worker for this session. Cleared on exit.
+      // not also spawn a duplicate worker for this session. Always cleaned up in finally.
       const liveWaiters = config.liveWaiters ?? defaultLiveWaiters;
       const waiterId = liveWaiters.add(sessionId);
-      const waitAttempt = config.connectionContext?.workerAttemptBinding;
-      const waitRunId = waitAttempt?.runId ?? config.connectionContext?.runId;
-      const waiterOwner = waitRunId
-        ? buildWorkerAttemptClaimOwner(
-            sessionId,
-            waitRunId,
-            waitAttempt?.attemptNumber ?? config.connectionContext?.workerControlBinding?.attemptNumber ?? 1,
-            waitAttempt?.dispatchIdempotencyKey,
-          )
-        : `live-worker:${sessionId}:${waiterId}`;
-
-      // P1 #8: emit worker.waiter.closed when this is the LAST live waiter on the
-      // session, so the continuation dispatcher redrives immediately instead of
-      // waiting for the lease sweep to notice the disconnect.
+      let cleanedUp = false;
       const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
         const wasLast = liveWaiters.remove(sessionId, waiterId);
         if (wasLast) {
           config.eventStore.appendEvent({
@@ -1093,27 +1444,14 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         }
       };
 
-      // P0 #5 + defect #2: race-free, sequence-anchored wait.
-      // waitForMatchingEventAfter subscribes to live events BEFORE re-querying
-      // durable state, so an event published between our start and our
-      // subscription cannot be lost. We anchor on the SEQUENCE of the last
-      // consumed feedback (not 0), so a multi-round review never replays an
-      // OLDER cycle's feedback — getEventsAfter is strictly exclusive, so only
-      // feedback published after the consumed one is ever returned. The anchor
-      // feedback id is also excluded by the predicate (defense in depth).
-      const anchor = lastSeenFeedbackId ?? session.lastConsumedFeedbackId;
-      let afterSeq = 0;
-      if (anchor) {
-        const anchorEvent = config.eventStore
-          .getEventsForSession(sessionId)
-          .find((e) => String((e.payload as { feedbackId?: unknown }).feedbackId ?? e.id) === anchor);
-        if (anchorEvent) afterSeq = anchorEvent.seq;
-      }
-      // Compare the FEEDBACK id (carried in the event payload as feedbackId),
-      // not the event id — the anchor/lastConsumedFeedbackId is a feedback id.
       const isUncommittedHandoff = (event: EventStoreEvent): boolean => {
         if (event.type !== "session.handoff") return false;
-        const transferId = (event.payload as { transferId?: unknown }).transferId;
+        const p = event.payload as { transferId?: unknown; fromOriginId?: unknown };
+        // If this connection is a transferred MCP origin, wake immediately with transferred.
+        if (originAuth.enforced && typeof p.fromOriginId === "string" && p.fromOriginId === originAuth.origin.id) {
+          return true;
+        }
+        const transferId = p.transferId;
         if (typeof transferId !== "string") return true;
         const latestState = config.eventStore.getEventsForSession(sessionId)
           .filter((candidate) => candidate.type === "session.handoff.state")
@@ -1123,86 +1461,94 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       };
       const predicate: EventPredicate = (event) =>
         (event.type === "review.feedback.provided" &&
-          String((event.payload as { feedbackId?: unknown }).feedbackId ?? event.id) !== anchor) ||
+          String((event.payload as { feedbackId?: unknown }).feedbackId ?? event.id) !== effectiveAnchor) ||
         event.type === "agent.run.cancelled" ||
         isUncommittedHandoff(event);
 
-      let matched: EventStoreEvent | null = null;
       const waitStartedAt = performance.now();
       try {
-        matched = await config.eventStore.waitForMatchingEventAfter(
+        const matched = await config.eventStore.waitForMatchingEventAfter(
           sessionId,
           afterSeq,
           predicate,
           timeoutMs ?? 300_000,
         );
-      } catch (error) {
-        cleanup();
         config.onPhaseTiming?.("event.review_wait", performance.now() - waitStartedAt);
-        throw error;
-      }
-      config.onPhaseTiming?.("event.review_wait", performance.now() - waitStartedAt);
 
-      if (!matched) {
-        cleanup();
-        return {
-          content: [{ type: "text" as const, text: `No review feedback received within ${Math.round((timeoutMs ?? 300_000) / 1000)}s. Use list_pending_reviews or get_work_session to recover, or call await_review_feedback again.` }],
-          structuredContent: { status: "timeout", sessionId, message: "Timeout waiting for feedback" },
+        if (!matched) {
+          return {
+            content: [{ type: "text" as const, text: `No review feedback received within ${Math.round((timeoutMs ?? 300_000) / 1000)}s. Call resume_review_work, get_work_session, or await_review_feedback again to continue.` }],
+            structuredContent: { status: "timeout" as const, sessionId, nextSeq: latestSeq, message: "Timeout waiting for feedback" },
+          };
+        }
+
+        if (matched.type === "agent.run.cancelled") {
+          const reason = String((matched.payload as { reason?: unknown }).reason ?? "cancelled");
+          return {
+            content: [{ type: "text" as const, text: `Session cancelled: ${reason}` }],
+            structuredContent: { status: "error" as const, sessionId, nextSeq: matched.seq, message: `Session cancelled: ${reason}` },
+            isError: true,
+          };
+        }
+
+        if (matched.type === "session.handoff") {
+          const handoff = matched.payload as { transferId?: unknown; toAgent?: unknown; toOriginId?: unknown };
+          const destLabel = typeof handoff.toAgent === "string"
+            ? handoff.toAgent
+            : typeof handoff.toOriginId === "string"
+              ? `origin ${handoff.toOriginId}`
+              : "the destination agent";
+          return {
+            content: [{ type: "text" as const, text: `This work session was handed off to ${destLabel}. Stop this turn; the destination will receive the persisted checkpoint and review context.` }],
+            structuredContent: {
+              status: "transferred" as const,
+              sessionId,
+              nextSeq: matched.seq,
+              message: `Handoff ${String(handoff.transferId ?? "")} is routing the next continuation to ${destLabel}.`,
+            },
+          };
+        }
+
+        const p = matched.payload;
+        const feedbackId = String(p.feedbackId ?? matched.id);
+        // P0-5: Read-only wait NEVER claims/mutates the continuation or inbox.
+        // Return the exact continuationId and available origin deliveryId so
+        // the caller explicitly invokes claim_review_work / acknowledge_review_work.
+        const continuation = config.continuationManager
+          .listForSession(sessionId)
+          .find((c) => c.reviewId === feedbackId && c.status !== "superseded");
+        const originDelivery = config.db && continuation
+          ? createOriginReturnInboxStore(config.db).getActiveForContinuation(continuation.id)
+          : config.db && originAuth.enforced
+            ? createOriginReturnInboxStore(config.db)
+                .listRecoverableForOrigin(originAuth.origin.id, originAuth.origin.bindingGeneration)
+                .find((d) => d.feedbackId === feedbackId)
+            : undefined;
+
+        const structured = {
+          id: feedbackId,
+          verdict: String(p.verdict ?? ""),
+          comments: p.comments as string | undefined,
+          requiredActions: p.requiredActions as string[] | undefined,
+          allowedNextActions: p.allowedNextActions as string[] | undefined,
+          reviewerId: p.reviewerId as string | undefined,
+          createdAt: matched.createdAt,
+          ...(continuation ? { continuationId: continuation.id } : {}),
+          ...(originDelivery ? { deliveryId: originDelivery.id, deliveryStatus: originDelivery.status } : {}),
         };
-      }
 
-      if (matched.type === "agent.run.cancelled") {
-        cleanup();
-        const reason = String((matched.payload as { reason?: unknown }).reason ?? "cancelled");
+        const deliveryActionHint = originDelivery
+          ? originDelivery.kind === "terminal_notice"
+            ? ` (deliveryId=${originDelivery.id}; call acknowledge_review_work)`
+            : ` (deliveryId=${originDelivery.id}; call claim_review_work before editing)`
+          : "";
         return {
-          content: [{ type: "text" as const, text: `Session cancelled: ${reason}` }],
-          structuredContent: { status: "error" as const, sessionId, nextSeq: matched.seq, message: `Session cancelled: ${reason}` },
-          isError: true,
+          content: [{ type: "text" as const, text: `Feedback received: ${p.verdict}${p.comments ? ` — ${p.comments}` : ""}${deliveryActionHint}` }],
+          structuredContent: { status: "feedback_ready" as const, sessionId, nextSeq: matched.seq, feedback: structured },
         };
-      }
-
-      if (matched.type === "session.handoff") {
+      } finally {
         cleanup();
-        const handoff = matched.payload as { transferId?: unknown; toAgent?: unknown };
-        const toAgent = typeof handoff.toAgent === "string" ? handoff.toAgent : "the destination agent";
-        return {
-          content: [{ type: "text" as const, text: `This work session was handed off to ${toAgent}. Stop this worker turn; the destination will receive the persisted checkpoint and review context.` }],
-          structuredContent: {
-            status: "transferred" as const,
-            sessionId,
-            nextSeq: matched.seq,
-            message: `Handoff ${String(handoff.transferId ?? "")} is routing the next continuation to ${toAgent}.`,
-          },
-        };
       }
-
-      const p = matched.payload;
-      const structured = {
-        id: String(p.feedbackId ?? matched.id),
-        verdict: String(p.verdict ?? ""),
-        comments: p.comments as string | undefined,
-        requiredActions: p.requiredActions as string[] | undefined,
-        allowedNextActions: p.allowedNextActions as string[] | undefined,
-        reviewerId: p.reviewerId as string | undefined,
-        createdAt: matched.createdAt,
-        continuationId: undefined as string | undefined,
-      };
-      const continuation = config.continuationManager
-        .listForSession(sessionId)
-        .find((c) => c.reviewId === structured.id && c.status === "pending");
-      const claimed = continuation
-        ? config.continuationManager.claim(waiterOwner, { id: continuation.id })
-        : null;
-      if (claimed) {
-        connectionWaiterOwners.set(claimed.id, waiterOwner);
-      }
-      structured.continuationId = claimed?.id;
-
-      cleanup();
-      return {
-        content: [{ type: "text" as const, text: `Feedback received: ${p.verdict}${p.comments ? ` — ${p.comments}` : ""}` }],
-        structuredContent: { status: "feedback_ready" as const, sessionId, nextSeq: matched.seq, feedback: structured },
-      };
     },
   );
 
@@ -1284,8 +1630,14 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "redrive_continuation");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
+      if (config.db && isMigrationConflictBlocked(config.db, { sessionId: workSessionId, continuationId })) {
+        return {
+          content: [{ type: "text" as const, text: `migration_conflict_blocked: Work session ${workSessionId} has unresolved duplicate-continuation migration conflicts; run owner_reconcile_migration_conflict first.` }],
+          isError: true,
+        };
+      }
       const continuation = config.continuationManager.get(continuationId);
-      if (!continuation || continuation.sessionId !== workSessionId || continuation.status !== "pending" || continuation.verdict !== "changes_requested") {
+      if (!continuation || continuation.migrationConflictGroup || continuation.sessionId !== workSessionId || continuation.status !== "pending" || continuation.verdict !== "changes_requested") {
         return { content: [{ type: "text" as const, text: "Continuation is not a pending changes-requested continuation for this work session." }], isError: true };
       }
       const outbox = config.dispatchOutbox;

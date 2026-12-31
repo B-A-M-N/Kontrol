@@ -75,6 +75,7 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
   let supervisorRuntime: SupervisorRuntime | undefined;
   let scheduledJobRuntime: import("../scheduling/scheduled-job-runtime.js").ScheduledJobRuntime | undefined;
   const bridgeBase: BridgeConfig = {
+    db: database,
     workspaces,
     workSessions,
     reviewCheckpoints,
@@ -83,6 +84,8 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
     continuationManager,
     dispatchOutbox,
     reviewWorkflow,
+    reviewRoutes: bridge.reviewRoutes,
+    reviewThreads: bridge.reviewThreads,
     missionLedger,
     supervisorRuns,
     onSupervisorResume: (workSessionId) => supervisorRuntime?.wake(workSessionId),

@@ -509,6 +509,22 @@ export class ProcessSessionManager {
     return this.agentPtyBindings?.listForWorkSession(workSessionId) ?? [];
   }
 
+  /** Corrective Review 95884e88 Item 4: Enumerate running processes on a workspace so origin transfer quiescence knows active writers. */
+  listRunningForWorkspace(workspaceId: string): Array<{ sessionId: string; ownerId: string; workSessionId?: string; startedAt: number }> {
+    const out: Array<{ sessionId: string; ownerId: string; workSessionId?: string; startedAt: number }> = [];
+    for (const session of this.sessions.values()) {
+      if (session.running && session.workspaceId === workspaceId) {
+        out.push({
+          sessionId: session.id,
+          ownerId: session.ownerId,
+          ...(session.workSessionId ? { workSessionId: session.workSessionId } : {}),
+          startedAt: session.startedAt,
+        });
+      }
+    }
+    return out;
+  }
+
   observeAgentPty(input: {
     workSessionId: string;
     processSessionId: string;

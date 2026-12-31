@@ -422,12 +422,12 @@ try {
 
     const cont = continuations.claim("worker-r14", { sessionId: input.workSessionId })!;
     continuations.markDelivered({ id: cont.id, expectedStatus: "claimed", claimOwner: "worker-r14", targetRunId: runRow.runId });
-    continuations.markCompleted(cont.id);
 
     writeFileSync(join(repoDir, markerName), "version=2\n", "utf8");
     const snap2 = await checkpoints.reviewChanges({ workspaceId: ws.id, root: ws.root, since: "workspace_open" });
     const sub2 = await reviewWorkflow.submitForReview({
       workSessionId: input.workSessionId,
+      continuationBinding: { continuationId: cont.id, feedbackId: cont.reviewId, workSessionId: input.workSessionId, producerRunId: runRow.runId, expectedStatus: "dispatched" },
       diff: snap2.patch,
       diffSha256: createHash("sha256").update(snap2.patch).digest("hex"),
       snapshotKind: snap2.snapshotKind,

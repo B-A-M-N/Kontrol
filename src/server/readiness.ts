@@ -87,6 +87,20 @@ export interface ReadinessDeps {
     providerConfigState: "matched" | "drifted" | "unknown";
     providerConfigDrift: boolean;
   } | undefined;
+  admissionRecoveryHealth?: () => {
+    resumed: number;
+    compensated: number;
+    reconciled: number;
+    skippedLive: number;
+    retryDeferred: number;
+    cleanupPending: number;
+    eventDeliveryPending: number;
+    eventDeliveryFailures: number;
+    inconsistent: number;
+    unrecoverable: number;
+    lastAttemptAt?: string;
+    lastSuccessfulRecoveryAt?: string;
+  };
 }
 
 /** Cache protocol probes briefly and coalesce concurrent readiness requests. */
@@ -154,6 +168,13 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
   checks.workspaceRegistry = { ok: deps.workspaceRegistryInitialized(), detail: "workspace registry initialized" };
   checks.reviewSubsystem = { ok: deps.reviewSubsystemInitialized(), detail: "review managers initialized" };
   checks.acpBridge = { ok: !config.acpEnabled || deps.acpDispatcherInitialized(), detail: config.acpEnabled ? "dispatcher initialized" : "ACP disabled" };
+  if (deps.admissionRecoveryHealth) {
+    const admHealth = deps.admissionRecoveryHealth();
+    checks.admissionRecovery = {
+      ok: admHealth.unrecoverable === 0 && admHealth.inconsistent === 0,
+      detail: `resumed=${admHealth.resumed}; compensated=${admHealth.compensated}; reconciled=${admHealth.reconciled}; skippedLive=${admHealth.skippedLive}; retryDeferred=${admHealth.retryDeferred}; cleanupPending=${admHealth.cleanupPending}; inconsistent=${admHealth.inconsistent}; unrecoverable=${admHealth.unrecoverable}; eventDeliveryPending=${admHealth.eventDeliveryPending}; eventDeliveryFailures=${admHealth.eventDeliveryFailures}${admHealth.lastAttemptAt ? `; lastAttempt=${admHealth.lastAttemptAt}` : ""}${admHealth.lastSuccessfulRecoveryAt ? `; lastSuccess=${admHealth.lastSuccessfulRecoveryAt}` : ""}`,
+    };
+  }
   // Configuration-level proof that ask-capable policies have a reviewer
   // credential source. loadConfig already rejects tunnel+ask-without-secret,
   // so this can only fail for non-tunnel modes whose credential wiring is

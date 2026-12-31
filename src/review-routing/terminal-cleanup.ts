@@ -16,6 +16,7 @@
  *   - `reconcileTerminalWorkSessionRoutesPage` (`src/server/startup-recovery.ts`)
  */
 import type { DatabaseHandle } from "../db/client.js";
+import { resolveAppliedSchemaState } from "../db/schema-state.js";
 
 export interface TerminalReviewCleanupSummary {
   closedRoutes: number;
@@ -28,15 +29,14 @@ export interface TerminalReviewCleanupSummary {
   revokedSessionGrants: number;
 }
 
-function isFullTerminalCleanupSchema(database: DatabaseHandle): boolean {
-  try {
-    const row = database.sqlite.prepare(
-      "select max(version) as version from kontrol_schema_migrations",
-    ).get() as { version?: number | null } | undefined;
-    return typeof row?.version === "number" && row.version >= 141;
-  } catch {
-    return false;
+function resolveTerminalCleanupSchemaStrictness(database: DatabaseHandle): boolean {
+  const state = resolveAppliedSchemaState(database, 141);
+  if (state.kind === "unknown") {
+    throw new Error(
+      `terminal_cleanup_schema_unknown: Cannot determine schema version during terminal review cleanup (${state.reason}).`,
+    );
   }
+  return state.kind === "known_current";
 }
 
 function runCleanupStatement(
@@ -63,7 +63,7 @@ export function closeReviewAuthorityForTerminalSession(
   workSessionId: string,
   now = new Date().toISOString(),
 ): TerminalReviewCleanupSummary {
-  const strictSchema = isFullTerminalCleanupSchema(database);
+  const strictSchema = resolveTerminalCleanupSchemaStrictness(database);
 
   const closedRoutes = runCleanupStatement(strictSchema, "review_routes", () =>
     database.sqlite.prepare(`

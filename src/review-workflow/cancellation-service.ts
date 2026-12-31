@@ -3,6 +3,7 @@
  */
 import type { EventStoreEvent } from "../event-log.js";
 import { enqueueExternalWorkflowEvent } from "../reviewer-invocation/external-events.js";
+import { createOriginReturnInboxStore } from "../mcp-origin/return-inbox-store.js";
 import {
   evaluateCorrelatedAcpRunQuiescence,
   fenceParticipantClaimForCancellation,
@@ -121,6 +122,9 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
 
       workSessions.updateStatus(input.sessionId, "cancelled");
       reviewRoutes?.closeThreadForSession(input.sessionId);
+      // Corrective Review F: Emit the replayable `cancelled` terminal notice
+      // ONLY when cancellation actually finalizes (NEVER during `cancelling`).
+      createOriginReturnInboxStore(db).enqueueCancelledTerminalNotice(input.sessionId, input.reason ?? "cancelled");
       try {
         db.sqlite.prepare(`
           update participant_task_claims
@@ -202,6 +206,11 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
         input.sessionId,
         input.reason ?? "session cancelled",
       );
+      // Corrective Review F: During `cancelling`, immediately fence all open
+      // per-origin return inbox claims/deliveries so no late claim or write
+      // succeeds, WITHOUT emitting a premature `cancelled` terminal notice.
+      // The terminal notice is emitted exclusively inside `finalizeCancellation()`.
+      createOriginReturnInboxStore(db).fenceForCancelling(input.sessionId);
 
       // 1. Fence participant task claim atomically inside the cancellation transaction
       //    AND persist a durable intent binding `(assignmentId, executionGeneration)` (F-014).

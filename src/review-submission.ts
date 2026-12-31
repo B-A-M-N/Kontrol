@@ -27,6 +27,14 @@ export interface ReviewSubmissionDTO {
   submissionNumber: number;
   reviewEpoch: number;
   status: string;
+  /** Explicit delivery progression separate from awaiting_review status (P0-1 #4). */
+  deliveryState?: "awaiting_review" | "queued" | "delivered" | "claimed" | "blocked";
+  handoffId?: string;
+  handoffStatus?: string;
+  authorOriginId?: string;
+  authorLabel?: string;
+  identityAssurance?: string;
+  reportSha256?: string;
   diffSha256?: string;
   snapshotKind?: "git" | "filesystem";
   snapshotRef?: string;

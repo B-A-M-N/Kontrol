@@ -343,12 +343,13 @@ try {
     });
     assert.equal(settle1.ok, true, `Round 1 settle failed: ${!settle1.ok ? settle1.message : ""}`);
 
-    // Worker consumes continuation (proving causal correction)
+    // Worker consumes continuation atomically through the canonical submission boundary
     const pendingCont = continuations.listPending(session.id)[0];
     assert.ok(pendingCont, "Expected durable continuation after changes_requested");
-    const contNow = new Date().toISOString();
-    db.sqlite.prepare("update continuations set status = 'completed', target = ?, delivered_at = ?, consumed_at = ? where id = ?")
-      .run(workerRunId, contNow, contNow, pendingCont.id);
+    const claimedCont = continuations.claim(`live-worker:${session.id}:${workerRunId}:att1`, { id: pendingCont.id });
+    assert.ok(claimedCont, "Expected worker to claim pending continuation before resubmission");
+    db.sqlite.prepare("update continuations set status = 'dispatched', target = ?, delivered_at = ? where id = ?")
+      .run(workerRunId, new Date().toISOString(), pendingCont.id);
 
     // Round 2 submission
     writeFileSync(join(repoDir, "src", "feature.ts"), "export const v = 2;\n", "utf8");
@@ -366,6 +367,13 @@ try {
         attemptNumber: 1,
         agentId: workerAgent.id,
         executionIdentitySha256: workerExecSha,
+      },
+      continuationBinding: {
+        continuationId: pendingCont.id,
+        feedbackId: pendingCont.reviewId,
+        workSessionId: session.id,
+        producerRunId: workerRunId,
+        producerAttemptNumber: 1,
       },
     });
     secondSubId = sub2.submissionId;

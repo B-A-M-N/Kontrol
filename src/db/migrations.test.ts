@@ -13,7 +13,7 @@ sqlite.pragma("foreign_keys = ON");
 try {
   migrateDatabase(sqlite);
   const schemaContract = inspectDatabaseSchemaContract(sqlite);
-  assert.equal(schemaContract.expectedTableCount, 78, "schema contract covers all Drizzle table mappings, including reviewer_event_delivery_attempts (v159)");
+  assert.equal(schemaContract.expectedTableCount, 87, "schema contract covers all Drizzle table mappings, including v165/v166 MCP origin, preset, return-inbox, conflict, transfer-invitation, credential-exchange, admission-reservation, and transfer-intent tables");
   assert.deepEqual(schemaContract.missing, [], "all Drizzle tables and columns are present in migrated SQLite");
   assert.equal(schemaContract.appliedVersion, LATEST_SCHEMA_VERSION);
   assert.ok(

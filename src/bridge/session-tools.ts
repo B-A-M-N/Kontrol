@@ -31,6 +31,24 @@ import {
 } from "../work-sessions/historical-recovery.js";
 import { readBuildIdentity } from "../runtime-identity.js";
 import { mcpServerVersionFromBuildMeta } from "../mcp/tool-logging.js";
+import { createMcpOriginStore, formatSafeAuthorLabel, supportedResumeModesForOrigin } from "../mcp-origin/origin-store.js";
+import { isMigrationConflictBlocked } from "../mcp-origin/migration-conflicts.js";
+import {
+  bindMaterializationToAuthorizedPlan,
+  compensateAdmissionReservation,
+  computeAdmissionRequestDigest,
+  createAdmissionReservationStore,
+  finalizeAdmission,
+  normalizePlannedAdmissionRouteContract,
+  withAdmissionLease,
+  type PlannedAdmissionRouteContract,
+} from "../mcp-origin/admission-reservations.js";
+import { resolveConfiguredWebUiReturnPath } from "../config.js";
+import { resolveDefaultConversationMode, resolveDefaultMaxRounds } from "../review-routing/defaults.js";
+import { resolveLiveConnectorInstanceId } from "../mcp-origin/origin-authority.js";
+import { commitPlannedRouteForSession, resolveStartSessionAdmission } from "../mcp-origin/admission.js";
+import { createWorkspaceReviewPresetStore } from "../mcp-origin/workspace-preset-store.js";
+import { retryableMutationValidationResult } from "../mutation-receipts.js";
 
 export type ReviewerDecisionAction = "approve" | "requestChanges" | "reject";
 
@@ -104,27 +122,50 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
     "start_work_session",
     {
       title: "Start work session",
-      description: "Create a work session linked to the current workspace. Enables auto-tracking of tool calls. Returns a sessionId. After submit_for_review, call await_review_feedback IMMEDIATELY (event-driven, blocks until feedback) — do NOT poll. check_review_status is a recovery-only fallback.",
+      description: "Create a work session linked to the current workspace. Supports ordinary direct tracking or explicit enforced reviewed-client work (e.g. reviewTarget='webui' with an owner-authorized workspace preset). Returns sessionId, originId, binding generation, effective policy, delivery requirement, route readiness, and supported resume modes. After submit_for_review, call await_review_feedback or resume_review_work.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier from open_workspace."),
         title: z.string().optional().describe("Optional title for this session."),
-        task: z.string().optional().describe("Optional task description used to initialize the durable task/reporting contract."),
-        reportDepth: z.enum(["brief", "full"]).optional().describe("Optional requested report depth ('brief' or 'full')."),
-        completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy. Use reviewer_approval_required for reviewer-gated work (webui_approval_required is accepted as a legacy alias)."),
+        task: z.string().optional().describe("Task description used to initialize the durable task/reporting contract (required when reviewTarget or routePreset is set)."),
+        reportDepth: z.enum(["brief", "full"]).optional().describe("Optional requested report depth ('brief' or 'full'). Enforced reviewed-client work requires 'full'."),
+        completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy. Use reviewer_approval_required for reviewer-gated work (webui_approval_required is accepted as a legacy alias with identical reviewer-approval semantics; it does not silently select a browser)."),
+        workflowMode: z.enum(["direct", "kontrol_enforced"]).optional().describe("Workflow enforcement mode ('direct' or 'kontrol_enforced')."),
+        reviewTarget: z.enum(["webui", "native_reviewer"]).optional().describe("Explicit reviewed-client target. Requires reviewer_approval_required, kontrol_enforced, a task contract, and full implementation reporting."),
+        routePreset: z.string().trim().min(1).max(120).optional().describe("Optional owner-authorized workspace review preset name (e.g. 'default'). Clients may request a preset but cannot grant themselves reviewer authority or set the destination principal."),
+        transportCapabilities: z.object({
+          connectedWait: z.boolean().optional(),
+          resumablePull: z.boolean().optional(),
+          verifiedWake: z.boolean().optional(),
+        }).optional().describe("Optional transport capabilities declared by the submitting MCP client."),
         workerIdentity: z.object({
           harness: z.string().trim().min(1).max(120),
           provider: z.string().trim().min(1).max(120).optional(),
           model: z.string().trim().min(1).max(200),
           agentId: z.string().trim().min(1).max(160).optional(),
-        }).optional().describe("Optional client-declared worker harness/provider/model for externally initiated coding sessions."),
+        }).optional().describe("Optional client-declared worker harness/provider/model for externally initiated coding sessions (kept separate from server-verified origin identity)."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
-      outputSchema: { sessionId: z.string(), status: z.string(), completionPolicy: z.string(), workflowMode: z.string() },
+      outputSchema: {
+        sessionId: z.string(),
+        status: z.string(),
+        completionPolicy: z.string(),
+        workflowMode: z.string(),
+        reviewTarget: z.enum(["webui", "native_reviewer"]).optional(),
+        deliveryRequirement: z.enum(["none", "reviewer_route_required", "webui_route_required"]).optional(),
+        routeId: z.string().optional(),
+        routeStatus: z.string().optional(),
+        originId: z.string().optional(),
+        originGeneration: z.number().int().optional(),
+        originReadiness: z.enum(["ready", "reconnect_requires_rebind", "untracked"]).optional(),
+        identityAssurance: z.enum(["verified_instance", "verified_credential", "declared_only", "unverified"]).optional(),
+        supportedResumeModes: z.array(z.enum(["connected_wait", "resumable_pull", "verified_wake"])).optional(),
+        nextAllowedOperation: z.string().optional(),
+      },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ workspaceId, title, task, reportDepth, completionPolicy, workerIdentity }) => {
+    async ({ workspaceId, title, task, reportDepth, completionPolicy, workflowMode, reviewTarget, routePreset, transportCapabilities, workerIdentity, clientMutationId }) => {
       const ctx = config.connectionContext;
       if (
         config.principalRole === "worker"
@@ -174,44 +215,435 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             }
           }
         }
-        const taskContract = (task || reportDepth)
-          ? buildWorkSessionTaskContract(task ?? title ?? "", { reportDepth })
+
+        // P0-1: Resolve admission contract & perform any remote route preflight
+        // OUTSIDE the SQLite transaction, using the shared policy resolver.
+        const admission = await resolveStartSessionAdmission(config, {
+          workspaceId,
+          title,
+          task,
+          reportDepth,
+          completionPolicy,
+          workflowMode,
+          reviewTarget,
+          routePreset,
+        });
+        if (!admission.ok) {
+          const actionHint = admission.ownerAction ? ` Owner action: ${admission.ownerAction}` : "";
+          return retryableMutationValidationResult({
+            content: [{ type: "text" as const, text: `${admission.code}: ${admission.message}${actionHint}` }],
+            structuredContent: {
+              ok: false,
+              code: admission.code,
+              error: admission.message,
+              ...(admission.ownerAction ? { ownerAction: admission.ownerAction } : {}),
+            },
+            isError: true,
+          });
+        }
+
+        const taskContract = (task || admission.reportDepth || admission.requireCompleteReport)
+          ? {
+              ...buildWorkSessionTaskContract(task ?? title ?? "", {
+                reportDepth: admission.reportDepth,
+              }),
+              ...(admission.requireCompleteReport ? { requireCompleteReport: true, reportDepth: "full" as const } : {}),
+            }
           : undefined;
+
         // Persist a truthful actor identity — never substitute authSource
         // ("oauth", "connector_token") or hardcoded "cli" for a human principal.
         const submittedBy = verifiedPrincipalId
           ?? (config.principalRole === "reviewer" ? "reviewer" : "client");
-        const session = config.workSessions.create({
-          workspaceSessionId: workspaceId,
-          submittedBy,
-          title,
-          completionPolicy,
-          ownerContextId: liveOwnerContextId(config) ?? config.principalId,
-          principalId: verifiedPrincipalId,
-          ...(taskContract ? { taskKind: taskContract.taskKind, taskContract } : {}),
+        const callerOwner = liveOwnerContextId(config) ?? config.principalId;
+
+        // P0-1 #3 + Corrective Review 95884e88 Item 3:
+        // Persist a durable `work_session_admission_reservations` row keyed by
+        // `(ownerPrincipalId, clientMutationId)` + `requestDigest` alongside the
+        // non-runnable `drafting` session, track stage transitions (`reserved` ->
+        // `route_created` -> `activated` -> `finalized`), strictly validate EVERY
+        // live route/thread field against `plannedRoute`, and recover cleanly on
+        // replay or startup.
+        const needsAsyncRoute = Boolean(admission.routePlan);
+        const ownerPrincipalForRes = verifiedPrincipalId ?? submittedBy;
+        const requestDigest = computeAdmissionRequestDigest({
+          workspaceId,
+          title: title ?? null,
+          task: task ?? null,
+          reviewTarget: admission.reviewTarget ?? null,
+          presetId: admission.preset?.id ?? null,
+          presetRevision: admission.preset?.revision ?? null,
+          completionPolicy: admission.completionPolicy,
+          workflowMode: admission.workflowMode,
         });
-        if (workerIdentity) {
-          config.workSessions.bindInitialExecutionAffinity?.({
-            workSessionId: session.id,
-            identity: {
-              agentId: workerIdentity.agentId?.trim() || `client:${workerIdentity.harness.trim()}`,
-              adapter: workerIdentity.harness.trim(),
-              adapterGeneration: "client_declared",
-              provider: workerIdentity.provider?.trim() || "client_declared",
-              model: workerIdentity.model.trim(),
-            },
-            sourceRunId: `client:${session.id}`,
-            sourceAttemptNumber: 1,
-            sourceDispatchIdempotencyKey: `client:${session.id}:initial`,
+        const plannedRouteContract: PlannedAdmissionRouteContract | undefined = admission.routePlan
+          ? (() => {
+              const rp = admission.routePlan!;
+              const deliveryTransport: "native_cdp" | "mcp_app" | "manual" =
+                rp.kind === "existing"
+                  ? rp.deliveryTransport
+                  : rp.kind === "native_cdp"
+                    ? "native_cdp"
+                    : rp.kind === "mcp_app"
+                      ? "mcp_app"
+                      : "manual";
+              const webuiProvider =
+                rp.kind === "existing"
+                  ? rp.webuiProvider
+                  : rp.kind === "native_cdp"
+                    ? rp.bootstrapPlan.provider
+                    : admission.preset?.webuiProvider;
+              const browserProfileId =
+                rp.kind === "existing"
+                  ? rp.browserProfileId
+                  : rp.kind === "native_cdp"
+                    ? rp.bootstrapPlan.browserProfileId
+                    : admission.preset?.browserProfileId;
+              const conversationMode =
+                rp.kind === "native_cdp"
+                  ? rp.bootstrapPlan.conversationMode
+                  : rp.kind === "mcp_app" || rp.kind === "manual"
+                    ? rp.mode
+                    : admission.preset?.conversationMode
+                      ?? resolveDefaultConversationMode({
+                        transport: deliveryTransport,
+                        hasProjectBinding: Boolean(
+                          rp.kind === "existing"
+                            ? rp.webuiProjectBindingId
+                            : admission.preset?.webuiProjectBindingId,
+                        ),
+                      });
+              const settlementMode =
+                rp.kind === "native_cdp"
+                  ? (rp.bootstrapPlan.settlementMode ?? admission.preset?.settlementMode ?? "reviewer_only")
+                  : (admission.preset?.settlementMode ?? "reviewer_only");
+              const maxReviewRounds =
+                rp.kind === "existing"
+                  ? (admission.preset?.maxReviewRounds ?? resolveDefaultMaxRounds("review_loop"))
+                  : (rp.maxRounds ?? admission.preset?.maxReviewRounds ?? resolveDefaultMaxRounds("review_loop"));
+              const ownerPrincipalId =
+                rp.kind === "mcp_app" || rp.kind === "external" || rp.kind === "manual"
+                  ? rp.ownerPrincipalId
+                  : admission.preset?.ownerPrincipalId ?? ownerPrincipalForRes;
+              const ownerContextId =
+                rp.kind === "mcp_app" || rp.kind === "external" || rp.kind === "manual"
+                  ? rp.ownerContextId
+                  : admission.preset?.ownerContextId ?? callerOwner;
+              const webuiProjectBindingId =
+                rp.kind === "existing"
+                  ? rp.webuiProjectBindingId
+                  : rp.kind === "native_cdp"
+                    ? rp.bootstrapPlan.webuiProjectBindingId
+                    : admission.preset?.webuiProjectBindingId;
+              const webuiProjectBindingRevision =
+                rp.kind === "existing"
+                  ? rp.webuiProjectBindingRevision
+                  : rp.kind === "native_cdp"
+                    ? rp.bootstrapPlan.webuiProjectBindingRevision
+                    : admission.preset?.webuiProjectBindingRevision;
+              // Pre-authorized return-path & connector identity derived strictly from
+              // server configuration/policy BEFORE materialization — NEVER copied back
+              // from a live route after creation (K166-06).
+              const defaultReturnPath =
+                deliveryTransport === "native_cdp" && settlementMode === "delivery_scoped_client" && webuiProvider && config.serverConfig
+                  ? resolveConfiguredWebUiReturnPath(config.serverConfig, webuiProvider)
+                  : undefined;
+              return normalizePlannedAdmissionRouteContract({
+                reviewTarget: admission.reviewTarget ?? "webui",
+                presetId: admission.preset?.id ?? null,
+                presetRevision: admission.preset?.revision ?? null,
+                deliveryTransport,
+                webuiProvider: webuiProvider ?? null,
+                webuiProjectBindingId: webuiProjectBindingId ?? null,
+                webuiProjectBindingRevision: webuiProjectBindingRevision ?? null,
+                browserProfileId: browserProfileId ?? null,
+                conversationMode: conversationMode ?? null,
+                settlementMode,
+                maxReviewRounds,
+                reservationOwnerPrincipalId: ownerPrincipalForRes,
+                ownerPrincipalId,
+                ownerContextId: ownerContextId ?? null,
+                expectedReturnPathPrincipalId: defaultReturnPath?.authenticatedPrincipalId?.trim() || null,
+                expectedConnectorIdentity: defaultReturnPath?.connectorIdentity?.trim() || null,
+                requiredActivationMode: null,
+                expectedRouteId: null,
+                expectedRouteEpoch: null,
+                reviewThreadId: null,
+              });
+            })()
+          : undefined;
+
+        const createCommitted = () => {
+          if (config.db && admission.preset) {
+            const latestPreset = createWorkspaceReviewPresetStore(config.db).getById(admission.preset.id);
+            if (!latestPreset || latestPreset.status !== "active" || latestPreset.revision !== admission.preset.revision) {
+              throw new Error(`preset_revision_conflict: Workspace review preset "${admission.preset.presetName}" changed during admission.`);
+            }
+          }
+          const createdSession = config.workSessions.create({
+            workspaceSessionId: workspaceId,
+            submittedBy,
+            title,
+            initialStatus: needsAsyncRoute ? "drafting" : "in_progress",
+            completionPolicy: admission.completionPolicy,
+            workflowMode: admission.workflowMode,
+            ownerContextId: callerOwner,
+            principalId: verifiedPrincipalId,
+            ...(taskContract ? { taskKind: taskContract.taskKind, taskContract } : {}),
+            ...(admission.reviewTarget ? { requiredReviewTarget: admission.reviewTarget } : {}),
+            ...(admission.preset ? {
+              requiredRoutePresetId: admission.preset.id,
+              requiredRoutePresetRevision: admission.preset.revision,
+            } : {}),
           });
+
+          let issuedOrigin: import("../mcp-origin/types.js").McpClientOrigin | undefined;
+          let issuedResumeToken: string | undefined;
+          if (config.db) {
+            const originStore = createMcpOriginStore(config.db);
+            const created = originStore.createOrigin({
+              workspaceSessionId: workspaceId,
+              workSessionId: createdSession.id,
+              authenticatedPrincipalId: verifiedPrincipalId ?? submittedBy,
+              ownerContextId: callerOwner,
+              connectorInstanceId: resolveLiveConnectorInstanceId(config),
+              issueResumeCredential: true,
+              // Corrective Review F: Do NOT allow client-declared verifiedWake
+              // to self-advertise verified automatic wake without a server-verified channel.
+              transportCapabilities: {
+                connectedWait: transportCapabilities?.connectedWait !== false,
+                resumablePull: transportCapabilities?.resumablePull,
+                verifiedWake: false,
+              },
+              declaredIdentity: workerIdentity,
+            });
+            issuedOrigin = created.origin;
+            issuedResumeToken = created.resumeToken;
+            config.workSessions.updateOriginBinding?.(createdSession.id, {
+              authorOriginId: created.origin.id,
+              activeOriginId: created.origin.id,
+              activeOriginGeneration: created.origin.bindingGeneration,
+            });
+          }
+
+          let reservationId: string | undefined;
+          let reservationLeaseToken: string | undefined;
+          let reservationRevision: number | undefined;
+          if (config.db && needsAsyncRoute && plannedRouteContract) {
+            const reservation = createAdmissionReservationStore(config.db).createReservation({
+              workspaceSessionId: workspaceId,
+              workSessionId: createdSession.id,
+              originId: issuedOrigin?.id,
+              ownerPrincipalId: ownerPrincipalForRes,
+              ownerContextId: callerOwner,
+              clientMutationId,
+              requestDigest,
+              plannedRoute: plannedRouteContract,
+            });
+            reservationId = reservation.id;
+            reservationLeaseToken = reservation.leaseToken;
+            reservationRevision = reservation.revision;
+          }
+
+          if (workerIdentity) {
+            config.workSessions.bindInitialExecutionAffinity?.({
+              workSessionId: createdSession.id,
+              identity: {
+                agentId: workerIdentity.agentId?.trim() || `client:${workerIdentity.harness.trim()}`,
+                adapter: workerIdentity.harness.trim(),
+                adapterGeneration: "client_declared",
+                provider: workerIdentity.provider?.trim() || "client_declared",
+                model: workerIdentity.model.trim(),
+              },
+              sourceRunId: `client:${createdSession.id}`,
+              sourceAttemptNumber: 1,
+              sourceDispatchIdempotencyKey: `client:${createdSession.id}:initial`,
+            });
+          }
+          return { session: createdSession, issuedOrigin, issuedResumeToken, reservationId, reservationLeaseToken, reservationRevision };
+        };
+
+        const committed = config.db
+          ? config.db.sqlite.transaction(createCommitted).immediate()
+          : createCommitted();
+
+        let routeId: string | undefined;
+        let routeStatus: string | undefined;
+        if (admission.routePlan && plannedRouteContract) {
+          const resStore = config.db ? createAdmissionReservationStore(config.db) : undefined;
+          let currentRevision = committed.reservationRevision;
+          const currentLeaseToken = committed.reservationLeaseToken;
+          try {
+            const runWithLease = async (assertOwnership: () => void) => {
+              const materialized = await commitPlannedRouteForSession(config, {
+                workSessionId: committed.session.id,
+                workspaceSessionId: workspaceId,
+                plan: admission.routePlan!,
+                preset: admission.preset,
+              });
+              assertOwnership();
+              routeId = materialized.routeId;
+              routeStatus = materialized.status;
+              // K166-06: Bind ONLY server-generated materialization receipt identity
+              // (`routeId`, `routeEpoch`, `reviewThreadId`) onto the immutable
+              // pre-authorized contract — NEVER rewrite authorized fields from live state!
+              const boundPlannedContract = bindMaterializationToAuthorizedPlan(plannedRouteContract, {
+                routeId: materialized.routeId,
+                routeEpoch: materialized.routeEpoch,
+                reviewThreadId: materialized.reviewThreadId,
+              });
+              if (resStore && committed.reservationId && currentRevision !== undefined) {
+                // K166-10: Persist `route_created` at the route creation boundary, then
+                // advance to `activated` once the route is active and ready for finalization.
+                const rc = resStore.transitionReservation({
+                  id: committed.reservationId,
+                  expectedStage: "reserved",
+                  expectedRevision: currentRevision,
+                  ...(currentLeaseToken ? { expectedLeaseToken: currentLeaseToken } : {}),
+                  nextStage: "route_created",
+                  updates: {
+                    routeId: materialized.routeId,
+                    reviewThreadId: materialized.reviewThreadId,
+                    plannedRoute: boundPlannedContract,
+                  },
+                });
+                if (!rc.ok) {
+                  throw new Error(`${rc.code}: ${rc.message}`);
+                }
+                currentRevision = rc.reservation.revision;
+
+                const act = resStore.transitionReservation({
+                  id: committed.reservationId,
+                  expectedStage: "route_created",
+                  expectedRevision: currentRevision,
+                  ...(currentLeaseToken ? { expectedLeaseToken: currentLeaseToken } : {}),
+                  nextStage: "activated",
+                  updates: {
+                    routeId: materialized.routeId,
+                    reviewThreadId: materialized.reviewThreadId,
+                    plannedRoute: boundPlannedContract,
+                  },
+                });
+                if (!act.ok) {
+                  throw new Error(`${act.code}: ${act.message}`);
+                }
+                currentRevision = act.reservation.revision;
+              }
+              assertOwnership();
+              if (config.db && committed.reservationId) {
+                // K166-04: Share the single authoritative atomic finalizer with startup recovery.
+                const finalized = finalizeAdmission({
+                  db: config.db,
+                  reservationId: committed.reservationId,
+                  expectedRevision: currentRevision,
+                  expectedLeaseToken: currentLeaseToken,
+                  source: "live",
+                  reviewRoutes: config.reviewRoutes,
+                  reviewThreads: config.reviewThreads,
+                  eventStore: config.eventStore,
+                });
+                if (finalized.kind === "rejected") {
+                  throw new Error(`${finalized.code}: ${finalized.message}`);
+                }
+              }
+            };
+
+            if (resStore && committed.reservationId && currentLeaseToken) {
+              // K166-19: Maintain ownership lease heartbeat throughout slow materialization.
+              await withAdmissionLease(
+                {
+                  store: resStore,
+                  reservationId: committed.reservationId,
+                  leaseToken: currentLeaseToken,
+                },
+                async ({ assertOwnership }) => runWithLease(assertOwnership),
+              );
+            } else {
+              await runWithLease(() => {});
+            }
+          } catch (routeError) {
+            // Canonical atomic compensation (K166-01, K166-03, K166-09):
+            // NEVER swallow cleanup failures, and NEVER destroy a competing
+            // finalized/running session!
+            const errMsg = routeError instanceof Error ? routeError.message : String(routeError);
+            if (config.db) {
+              const comp = compensateAdmissionReservation({
+                db: config.db,
+                reservationId: committed.reservationId,
+                workSessionId: committed.session.id,
+                originId: committed.issuedOrigin?.id,
+                expectedLeaseToken: currentLeaseToken,
+                reason: errMsg,
+                eventStore: config.eventStore,
+              });
+              if (comp.kind === "already_finalized" || comp.kind === "stale_reservation") {
+                throw new Error(
+                  `admission_competed_with_finalization: Admission cleanup skipped because reservation entered terminal/live state (${comp.kind}). Original error: ${errMsg}`,
+                );
+              }
+              if (comp.kind === "cleanup_pending" || comp.kind === "cleanup_state_unpersisted") {
+                throw new Error(
+                  `${comp.kind}: ${errMsg} (compensation incomplete: ${comp.error})`,
+                );
+              }
+            }
+            throw routeError;
+          }
         }
+
+        // Set active workspace context ONLY after durable commit succeeds.
         const scopeKey = workspaceScopeSessionKey(config);
         if (scopeKey || !config.connectionContext) {
-          config.workspaces.setActiveSession(workspaceId, session.id, scopeKey);
+          config.workspaces.setActiveSession(workspaceId, committed.session.id, scopeKey);
         }
+
+        const supportedResumeModes = committed.issuedOrigin
+          ? supportedResumeModesForOrigin(committed.issuedOrigin)
+          : undefined;
+        const originReadiness = !committed.issuedOrigin
+          ? "untracked"
+          : committed.issuedOrigin.status === "active"
+            ? "ready"
+            : "reconnect_requires_rebind";
+        const nextAllowedOperation = committed.session.completionPolicy === "agent_completion"
+          ? "edit_workspace_or_complete"
+          : "submit_for_review";
+
         return {
-          content: [{ type: "text" as const, text: `Session ${session.id} active. Tool calls will be logged. ${session.completionPolicy === "agent_completion" ? "This session does not require reviewer approval." : "Use submit_for_review when ready."}` }],
-          structuredContent: { sessionId: session.id, status: "in_progress", completionPolicy: session.completionPolicy, workflowMode: session.workflowMode },
+          content: [{
+            type: "text" as const,
+            text: `Session ${committed.session.id} active (${committed.session.workflowMode}/${committed.session.completionPolicy}).${committed.issuedOrigin ? ` Origin ${committed.issuedOrigin.id} (gen ${committed.issuedOrigin.bindingGeneration}, ${committed.issuedOrigin.identityAssurance}).` : ""}${routeId ? ` Review route ${routeId} (${routeStatus}).` : ""} ${committed.session.completionPolicy === "agent_completion" ? "This session does not require reviewer approval." : "Use submit_for_review when ready."}`,
+          }],
+          structuredContent: {
+            sessionId: committed.session.id,
+            status: "in_progress",
+            completionPolicy: committed.session.completionPolicy,
+            workflowMode: committed.session.workflowMode,
+            ...(admission.reviewTarget ? { reviewTarget: admission.reviewTarget } : {}),
+            deliveryRequirement: admission.deliveryRequirement,
+            ...(routeId ? { routeId } : {}),
+            ...(routeStatus ? { routeStatus } : {}),
+            ...(committed.issuedOrigin ? {
+              originId: committed.issuedOrigin.id,
+              originGeneration: committed.issuedOrigin.bindingGeneration,
+              originReadiness,
+              identityAssurance: committed.issuedOrigin.identityAssurance,
+              supportedResumeModes,
+            } : { originReadiness: "untracked" as const }),
+            nextAllowedOperation,
+          },
+          // One-time host-held resume credential returned strictly via `_meta`
+          // and stripped before mutation-receipt persistence; NEVER echoed in
+          // prompts, cards, events, URLs, or receipts.
+          ...(committed.issuedResumeToken && committed.issuedOrigin ? {
+            _meta: {
+              hostOriginCredential: {
+                originId: committed.issuedOrigin.id,
+                bindingGeneration: committed.issuedOrigin.bindingGeneration,
+                resumeToken: committed.issuedResumeToken,
+              },
+            },
+          } : {}),
         };
       } catch (error) {
         return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : "Failed" }], isError: true };
@@ -371,6 +803,12 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           removals: z.number(),
           diffSha256: z.string().optional(),
           reviewEpoch: z.number().optional(),
+          deliveryState: z.enum(["awaiting_review", "queued", "delivered", "claimed", "blocked"]).optional(),
+          handoffId: z.string().optional(),
+          handoffStatus: z.string().optional(),
+          authorOriginId: z.string().optional(),
+          authorLabel: z.string().optional(),
+          identityAssurance: z.string().optional(),
         }).optional(),
         latestFeedback: z.object({
           id: z.string(),
@@ -513,6 +951,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           reject: z.object({ enabled: z.boolean(), reason: z.string().optional() }),
           cancel: z.object({ enabled: z.boolean(), confirmationRequired: z.boolean() }),
           handoff: z.object({ enabled: z.boolean(), reason: z.string().optional() }),
+          reassignOnChangesRequested: z.object({ enabled: z.boolean(), reason: z.string().optional() }).optional(),
           configureReviewRoute: z.object({ enabled: z.boolean() }).optional(),
           pauseReviewRoute: z.object({ enabled: z.boolean(), expectedRevision: z.number().optional() }).optional(),
           resumeReviewRoute: z.object({ enabled: z.boolean(), expectedRevision: z.number().optional() }).optional(),
@@ -522,9 +961,30 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           fromAgent: z.string().optional(),
           toAgent: z.string(),
           toAgentId: z.string().optional(),
-          state: z.enum(["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked"]),
+          state: z.enum(["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked", "aborted"]),
           detail: z.string().optional(),
           updatedAt: z.string(),
+        }).optional(),
+        originReturn: z.object({
+          authorOriginId: z.string().optional(),
+          authorLabel: z.string().optional(),
+          authorAssurance: z.string().optional(),
+          assigneeOriginId: z.string().optional(),
+          assigneeGeneration: z.number().int().optional(),
+          assigneeStatus: z.string().optional(),
+          deliveryId: z.string().optional(),
+          deliveryKind: z.string().optional(),
+          deliveryState: z.string().optional(),
+          requiredReviewTarget: z.string().optional(),
+          acceptedTransferInvitations: z.array(z.object({
+            invitationId: z.string(),
+            destinationOriginId: z.string(),
+            destinationOriginGeneration: z.number().int(),
+            destinationLabel: z.string(),
+            identityAssurance: z.string(),
+            expiresAt: z.string(),
+            reason: z.string(),
+          })).optional(),
         }).optional(),
       },
       _meta: {},
@@ -707,15 +1167,84 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           submissionCount: config.workSessions.getSubmissions(sessionId).length,
           lastSeq,
           updatedAt: session.updatedAt,
-          latestSubmission: latestSubmission ? {
-            submissionId: latestSubmission.id,
-            submissionNumber: latestSubmission.submissionNumber,
-            status: latestSubmission.status,
-            additions: latestSubmission.additions ?? 0,
-            removals: latestSubmission.removals ?? 0,
-            diffSha256: latestSubmission.diffSha256 ?? undefined,
-            reviewEpoch: latestSubmission.reviewEpoch ?? undefined,
-          } : undefined,
+          latestSubmission: (() => {
+            if (!latestSubmission) return undefined;
+            const subLink = config.db
+              ? createMcpOriginStore(config.db).getSubmissionOriginLink(latestSubmission.id)
+              : undefined;
+            const subHandoff = config.reviewRoutes?.getHandoffBySubmission(
+              sessionId,
+              latestSubmission.id,
+              latestSubmission.reviewEpoch,
+            );
+            const deliveryState: "awaiting_review" | "queued" | "delivered" | "claimed" | "blocked" | undefined = subHandoff
+              ? (subHandoff.status === "claimed"
+                  ? "claimed"
+                  : subHandoff.status === "under_review" || subHandoff.status === "ready"
+                    ? "delivered"
+                    : subHandoff.status === "blocked"
+                      ? "blocked"
+                      : "queued")
+              : session.status === "awaiting_review"
+                ? "awaiting_review"
+                : undefined;
+            return {
+              submissionId: latestSubmission.id,
+              submissionNumber: latestSubmission.submissionNumber,
+              status: latestSubmission.status,
+              additions: latestSubmission.additions ?? 0,
+              removals: latestSubmission.removals ?? 0,
+              diffSha256: latestSubmission.diffSha256 ?? undefined,
+              reviewEpoch: latestSubmission.reviewEpoch ?? undefined,
+              ...(deliveryState ? { deliveryState } : {}),
+              ...(subHandoff ? { handoffId: subHandoff.id, handoffStatus: subHandoff.status } : {}),
+              ...(subLink ? {
+                authorOriginId: subLink.originId,
+                authorLabel: subLink.authorLabel,
+                identityAssurance: subLink.identityAssurance,
+              } : {}),
+            };
+          })(),
+          originReturn: (() => {
+            if (!config.db) return undefined;
+            const originStore = createMcpOriginStore(config.db);
+            const authorOrigin = session.authorOriginId ? originStore.getOrigin(session.authorOriginId) : undefined;
+            const assigneeOrigin = session.activeOriginId ? originStore.getOrigin(session.activeOriginId) : authorOrigin;
+            if (!authorOrigin && !assigneeOrigin && !session.requiredReviewTarget) return undefined;
+            const latestDeliveryRow = config.db.sqlite.prepare(`
+              select id, kind, status
+                from origin_return_inbox
+               where work_session_id = ?
+               order by review_epoch desc, created_at desc, id desc
+               limit 1
+            `).get(sessionId) as { id: string; kind: string; status: string } | undefined;
+            const acceptedTransferInvitations = assigneeOrigin && assigneeOrigin.status === "active"
+              ? originStore.listAcceptedTransferInvitationsForSession({
+                  workSessionId: sessionId,
+                  sourceOriginId: assigneeOrigin.id,
+                  sourceOriginGeneration: assigneeOrigin.bindingGeneration,
+                })
+              : [];
+            return {
+              ...(authorOrigin ? {
+                authorOriginId: authorOrigin.id,
+                authorLabel: formatSafeAuthorLabel(authorOrigin),
+                authorAssurance: authorOrigin.identityAssurance,
+              } : {}),
+              ...(assigneeOrigin ? {
+                assigneeOriginId: assigneeOrigin.id,
+                assigneeGeneration: assigneeOrigin.bindingGeneration,
+                assigneeStatus: assigneeOrigin.status,
+              } : {}),
+              ...(latestDeliveryRow ? {
+                deliveryId: latestDeliveryRow.id,
+                deliveryKind: latestDeliveryRow.kind,
+                deliveryState: latestDeliveryRow.status,
+              } : {}),
+              ...(session.requiredReviewTarget ? { requiredReviewTarget: session.requiredReviewTarget } : {}),
+              acceptedTransferInvitations,
+            };
+          })(),
           latestFeedback: latestFeedback ? {
             id: latestFeedback.id,
             submissionId: latestFeedback.submissionId,
@@ -864,23 +1393,60 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                   maxReviewRounds: reviewRoute.maxReviewRounds,
                 }
               : undefined;
+            const decisionMap = Object.fromEntries((["approve", "requestChanges", "reject"] as const).map((action) => {
+              const d = evaluateReviewerDecisionAvailability({
+                session,
+                submission: latestSubmission,
+                route: routeProjection,
+                handoff: handoffForSubmission,
+                reviewerOwnerContextId: expectedReviewerContext,
+                action,
+              });
+              return [action, { enabled: d.enabled, ...(d.reason ? { reason: d.reason } : {}) }];
+            })) as Record<"approve" | "requestChanges" | "reject", { enabled: boolean; reason?: string }>;
+
+            // Corrective Review 95884e88 Item 1: Separate `reassignOnChangesRequested`
+            // from standalone `handoff` (which remains restricted during awaiting_review).
+            const reassignOnChangesRequested = ((): { enabled: boolean; reason?: string } => {
+              if (!isReviewer(config.principalRole)) {
+                return { enabled: false, reason: "Reassignment requires an authenticated reviewer role." };
+              }
+              if (reviewRoute?.settlementMode === "delivery_scoped_client" && config.principalRole !== "reviewer") {
+                return { enabled: false, reason: "Delivery-scoped reviewers cannot reassign sessions." };
+              }
+              if (isTerminal || isCancelling) {
+                return { enabled: false, reason: `Session is ${session.status}.` };
+              }
+              if (!decisionMap.requestChanges.enabled) {
+                return { enabled: false, reason: decisionMap.requestChanges.reason ?? "Request Changes is not currently permitted." };
+              }
+              if (!latestSubmission || latestSubmission.status !== "pending" || latestSubmission.reviewEpoch !== session.reviewEpoch) {
+                return { enabled: false, reason: "Reassignment requires a current pending submission at the active review epoch." };
+              }
+              if (reviewRoute && reviewRoute.admittedReviewRounds >= reviewRoute.maxReviewRounds) {
+                return { enabled: false, reason: "Review round budget is exhausted." };
+              }
+              if (config.db && isMigrationConflictBlocked(config.db, { sessionId })) {
+                return { enabled: false, reason: "Session has unresolved migration conflicts; reconcile before reassigning." };
+              }
+              const activeOrigId = session.activeOriginId ?? session.authorOriginId;
+              const activeOrig = activeOrigId && config.db
+                ? createMcpOriginStore(config.db).getOrigin(activeOrigId)
+                : undefined;
+              if (!activeOrig || activeOrig.status !== "active") {
+                return { enabled: false, reason: "No active MCP submitting origin is bound to this session." };
+              }
+              return { enabled: true };
+            })();
+
             return {
-              ...(Object.fromEntries((["approve", "requestChanges", "reject"] as const).map((action) => {
-                const d = evaluateReviewerDecisionAvailability({
-                  session,
-                  submission: latestSubmission,
-                  route: routeProjection,
-                  handoff: handoffForSubmission,
-                  reviewerOwnerContextId: expectedReviewerContext,
-                  action,
-                });
-                return [action, { enabled: d.enabled, ...(d.reason ? { reason: d.reason } : {}) }];
-              })) as Record<"approve" | "requestChanges" | "reject", { enabled: boolean; reason?: string }>),
+              ...decisionMap,
               cancel: { enabled: !isTerminal && !isCancelling, confirmationRequired: true },
               handoff: {
                 enabled: !isTerminal && !isCancelling && !isAwaitingReview,
                 ...(isAwaitingReview ? { reason: "Submission awaiting review" } : {}),
               },
+              reassignOnChangesRequested,
               configureReviewRoute: { enabled: !isTerminal && !isCancelling },
               ...(reviewRoute && !isTerminal && !isCancelling ? {
                 pauseReviewRoute: { enabled: reviewRoute.status === "active", expectedRevision: reviewRoute.revision },
@@ -896,7 +1462,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             if (!transferId) return undefined;
             const stateEvent = config.eventStore.getLatestEventForSession(sessionId, "session.handoff.state", { field: "transferId", value: transferId });
             const sp = stateEvent?.payload as Record<string, unknown> | undefined;
-            const states = ["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked"];
+            const states = ["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked", "aborted"];
             const state = sp && typeof sp.state === "string" && states.includes(sp.state) ? sp.state : "requested";
             const toAgent = typeof p.toAgent === "string" ? p.toAgent : "";
             if (!toAgent) return undefined;
@@ -905,7 +1471,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
               ...(typeof p.fromAgent === "string" ? { fromAgent: p.fromAgent } : {}),
               toAgent,
               ...(typeof p.toAgentId === "string" ? { toAgentId: p.toAgentId } : {}),
-              state: state as "requested" | "quiescing_source" | "destination_ready" | "committed" | "retry_safe" | "reconciliation_required" | "blocked",
+              state: state as "requested" | "quiescing_source" | "destination_ready" | "committed" | "retry_safe" | "reconciliation_required" | "blocked" | "aborted",
               ...(sp && typeof sp.detail === "string" ? { detail: sp.detail } : {}),
               updatedAt: stateEvent?.createdAt ?? request.createdAt,
             };

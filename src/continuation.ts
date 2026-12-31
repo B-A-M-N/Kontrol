@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, lt, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, ne, or } from "drizzle-orm";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import { continuations, type ContinuationRow } from "./db/schema.js";
 import { enqueueExternalWorkflowEvent } from "./reviewer-invocation/external-events.js";
+import type { ContinuationTargetKind } from "./mcp-origin/types.js";
+import { isMigrationConflictBlocked } from "./mcp-origin/migration-conflicts.js";
 
 /**
  * Continuation — durable review-to-agent handoff packet.
@@ -42,6 +44,15 @@ export interface Continuation {
   reconciliationDispatchKey?: string;
   reconciliationRemoteRunId?: string;
   reconciliationEvidenceJson?: string;
+  /** Durable typed routing target (P0-3): never falls through to generic ACP for mcp_origin. */
+  targetKind?: ContinuationTargetKind;
+  targetOriginId?: string;
+  targetOriginGeneration?: number;
+  sourceSubmissionId?: string;
+  transferId?: string;
+  claimGeneration: number;
+  claimExpiresAt?: string;
+  migrationConflictGroup?: string;
 }
 
 export interface CompleteConsumedContinuationInput {
@@ -58,6 +69,8 @@ export interface CompleteConsumedContinuationInput {
   claimOwnerIfPending?: string;
   /** Optional claim timestamp (e.g. submission.createdAt) to keep causal order `claimedAt <= sub.createdAt <= consumedAt` across ms boundaries. */
   claimedAtIfPending?: string;
+  /** Optional consumption timestamp (e.g. submission.createdAt) to keep causal order `delivered <= consumed <= submission` across ms boundaries. */
+  consumedAt?: string;
 }
 
 export type CompleteConsumedContinuationResult =
@@ -120,6 +133,11 @@ export interface CreateContinuationInput {
   feedbackSummary?: string;
   resumeInstructions?: string;
   submissionMessage?: string;
+  targetKind?: ContinuationTargetKind;
+  targetOriginId?: string;
+  targetOriginGeneration?: number;
+  sourceSubmissionId?: string;
+  transferId?: string;
 }
 
 export interface ContinuationManager {
@@ -129,9 +147,9 @@ export interface ContinuationManager {
   listPending(sessionId?: string): Continuation[];
   listReconciliationRequired(): Continuation[];
   listForSession(sessionId: string): Continuation[];
-  claim(owner: string, opts?: { id?: string; sessionId?: string }): Continuation | null;
-  release(owner: string, opts?: { id?: string; sessionId?: string }): void;
-  reapExpiredClaims(leaseMs: number, owner?: string): number;
+  claim(owner: string, opts?: { id?: string; sessionId?: string; leaseMs?: number }): Continuation | null;
+  release(owner: string, opts?: { id?: string; sessionId?: string; expectedClaimGeneration?: number }): void;
+  reapExpiredClaims(leaseMs: number, owner?: string, hooks?: { onBeforeUpdate?: (row: Continuation) => void }): number;
   supersede(id: string, reason: string): boolean;
   supersedeForSession(sessionId: string, reason: string): number;
   markDelivered(input: {
@@ -144,13 +162,13 @@ export interface ContinuationManager {
   resolveReconciliation(input: ResolveReconciliationInput): boolean;
   /** Fenced completion for a claimed non-actionable continuation (e.g. dispatcher defensive guard). */
   completeClaimedNonActionable(input: { id: string; claimOwner: string }): boolean;
-  /** Fenced completion for the explicit `mark_continuation_consumed` MCP tool. */
+  /** Fenced completion for the explicit `mark_continuation_consumed` MCP tool (non-actionable work only). */
   completeByTool(input: {
     id: string;
     expectedSessionId: string;
     expectedClaimOwner?: string;
-  }): { ok: true; status: "consumed" | "already_consumed" } | { ok: false; code: "not_found" | "session_mismatch" | "invalid_status" | "claim_owner_mismatch"; reason: string };
-  /** @deprecated Test/fixture compatibility only. Refuses terminal/superseded/reconciliation_required rows. */
+  }): { ok: true; status: "consumed" | "already_consumed" } | { ok: false; code: "not_found" | "session_mismatch" | "invalid_status" | "claim_owner_mismatch" | "actionable_requires_resubmission"; reason: string };
+  /** @deprecated Non-actionable compatibility only. Rejects actionable changes_requested continuations. */
   markCompleted(id: string): void;
   completeConsumedContinuation(input: CompleteConsumedContinuationInput): CompleteConsumedContinuationResult;
   runInTransaction<T>(fn: () => T): T;
@@ -201,6 +219,13 @@ export function createContinuationManager(
         resumeInstructions: input.resumeInstructions ?? null,
         status: "pending",
         target: null,
+        targetKind: input.targetKind ?? null,
+        targetOriginId: input.targetOriginId ?? null,
+        targetOriginGeneration: input.targetOriginGeneration ?? null,
+        sourceSubmissionId: input.sourceSubmissionId ?? null,
+        transferId: input.transferId ?? null,
+        claimGeneration: 0,
+        claimExpiresAt: null,
         promptText,
         createdAt: now,
       })
@@ -220,6 +245,12 @@ export function createContinuationManager(
       feedbackSummary: input.feedbackSummary,
       resumeInstructions: input.resumeInstructions,
       status: "pending",
+      targetKind: input.targetKind,
+      targetOriginId: input.targetOriginId,
+      targetOriginGeneration: input.targetOriginGeneration,
+      sourceSubmissionId: input.sourceSubmissionId,
+      transferId: input.transferId,
+      claimGeneration: 0,
       promptText,
       createdAt: now,
     };
@@ -258,8 +289,8 @@ export function createContinuationManager(
       .from(continuations)
       .where(
         sessionId
-          ? and(eq(continuations.status, "pending"), eq(continuations.sessionId, sessionId))
-          : eq(continuations.status, "pending"),
+          ? and(eq(continuations.status, "pending"), eq(continuations.sessionId, sessionId), isNull(continuations.migrationConflictGroup))
+          : and(eq(continuations.status, "pending"), isNull(continuations.migrationConflictGroup)),
       )
       .orderBy(asc(continuations.createdAt));
     return query.all().map(rowToContinuation);
@@ -273,7 +304,7 @@ export function createContinuationManager(
       .map(rowToContinuation);
   }
 
-  function claim(owner: string, opts?: { id?: string; sessionId?: string }): Continuation | null {
+  function claim(owner: string, opts?: { id?: string; sessionId?: string; leaseMs?: number }): Continuation | null {
     let candidate: ContinuationRow | undefined;
     if (opts?.id) {
       candidate = database.db.select().from(continuations).where(eq(continuations.id, opts.id)).get();
@@ -281,7 +312,7 @@ export function createContinuationManager(
       candidate = database.db
         .select()
         .from(continuations)
-        .where(and(eq(continuations.status, "pending"), eq(continuations.sessionId, opts.sessionId)))
+        .where(and(eq(continuations.status, "pending"), eq(continuations.sessionId, opts.sessionId), isNull(continuations.migrationConflictGroup)))
         .orderBy(asc(continuations.createdAt))
         .limit(1)
         .get();
@@ -289,17 +320,41 @@ export function createContinuationManager(
       candidate = database.db
         .select()
         .from(continuations)
-        .where(eq(continuations.status, "pending"))
+        .where(and(eq(continuations.status, "pending"), isNull(continuations.migrationConflictGroup)))
         .orderBy(asc(continuations.createdAt))
         .limit(1)
         .get();
     }
     if (!candidate || candidate.status !== "pending") return null;
+    // Corrective Review 95884e88 Item 2: Universal quarantine predicate —
+    // never claim a continuation with a migration_conflict_group or belonging
+    // to a session with unresolved migration conflicts.
+    if (candidate.migrationConflictGroup) return null;
+    if (isMigrationConflictBlocked(database, { sessionId: candidate.sessionId, continuationId: candidate.id })) {
+      return null;
+    }
 
+    const nowMs = Date.now();
+    const claimedAt = new Date(nowMs).toISOString();
+    const claimExpiresAt = opts?.leaseMs !== undefined
+      ? new Date(nowMs + Math.max(1_000, opts.leaseMs)).toISOString()
+      : null;
+    const nextGen = (candidate.claimGeneration ?? 0) + 1;
     const updated = database.db
       .update(continuations)
-      .set({ status: "claimed", claimOwner: owner, claimedAt: new Date().toISOString() })
-      .where(and(eq(continuations.id, candidate.id), eq(continuations.status, "pending")))
+      .set({
+        status: "claimed",
+        claimOwner: owner,
+        claimedAt,
+        claimGeneration: nextGen,
+        claimExpiresAt,
+      })
+      .where(and(
+        eq(continuations.id, candidate.id),
+        eq(continuations.status, "pending"),
+        eq(continuations.claimGeneration, candidate.claimGeneration ?? 0),
+        isNull(continuations.migrationConflictGroup),
+      ))
       .run();
     if (updated.changes === 0) return null;
 
@@ -307,49 +362,98 @@ export function createContinuationManager(
     return claimed ? rowToContinuation(claimed) : null;
   }
 
-  function release(owner: string, opts?: { id?: string; sessionId?: string }): void {
-    let where;
-    if (opts?.id) {
-      where = and(eq(continuations.status, "claimed"), eq(continuations.id, opts.id), eq(continuations.claimOwner, owner));
-    } else if (opts?.sessionId) {
-      where = and(eq(continuations.status, "claimed"), eq(continuations.sessionId, opts.sessionId), eq(continuations.claimOwner, owner));
-    } else {
-      where = and(eq(continuations.status, "claimed"), eq(continuations.claimOwner, owner));
+  function release(owner: string, opts?: { id?: string; sessionId?: string; expectedClaimGeneration?: number }): void {
+    const predicates = [eq(continuations.status, "claimed"), eq(continuations.claimOwner, owner)];
+    if (opts?.id) predicates.push(eq(continuations.id, opts.id));
+    else if (opts?.sessionId) predicates.push(eq(continuations.sessionId, opts.sessionId));
+    if (opts?.expectedClaimGeneration !== undefined) {
+      predicates.push(eq(continuations.claimGeneration, opts.expectedClaimGeneration));
     }
     database.db
       .update(continuations)
-      .set({ status: "pending", claimOwner: null, claimedAt: null })
-      .where(where)
+      .set({ status: "pending", claimOwner: null, claimedAt: null, claimExpiresAt: null })
+      .where(and(...predicates))
       .run();
   }
 
-  function reapExpiredClaims(leaseMs: number, owner?: string): number {
-    const cutoff = new Date(Date.now() - leaseMs).toISOString();
-    const base = and(eq(continuations.status, "claimed"), lt(continuations.claimedAt, cutoff));
+  function reapExpiredClaims(
+    leaseMs: number,
+    owner?: string,
+    hooks?: { onBeforeUpdate?: (row: Continuation) => void },
+  ): number {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const cutoff = new Date(nowMs - leaseMs).toISOString();
+    const expiryPredicate = or(
+      lt(continuations.claimExpiresAt, nowIso),
+      and(isNull(continuations.claimExpiresAt), lt(continuations.claimedAt, cutoff)),
+    );
+    // Corrective Review B: Make origin_return_inbox the sole authoritative MCP
+    // editing clock; exclude `target_kind = 'mcp_origin'` from the generic 60s
+    // dispatcher reap path so all MCP-origin expiry flows atomically through
+    // `originReturnInbox.reapExpiredClaims()`.
+    const nonMcpOrigin = or(isNull(continuations.targetKind), ne(continuations.targetKind, "mcp_origin"));
+    const base = and(
+      eq(continuations.status, "claimed"),
+      isNull(continuations.migrationConflictGroup),
+      nonMcpOrigin,
+      expiryPredicate,
+    );
     const where = owner ? and(base, eq(continuations.claimOwner, owner)) : base;
     const expired = database.db.select().from(continuations).where(where).all();
     if (expired.length === 0) return 0;
+    let reaped = 0;
     for (const row of expired) {
-      database.db
+      if (isMigrationConflictBlocked(database, { sessionId: row.sessionId, continuationId: row.id })) {
+        continue;
+      }
+      hooks?.onBeforeUpdate?.(rowToContinuation(row));
+      // P0-4: Fence every expiry reset with exact status, claim_generation,
+      // claim_owner, and expiry timestamp so a stale scan can NEVER overwrite
+      // a completed row or a newer claim.
+      const predicates = [
+        eq(continuations.id, row.id),
+        eq(continuations.status, "claimed"),
+        eq(continuations.claimGeneration, row.claimGeneration ?? 0),
+        isNull(continuations.migrationConflictGroup),
+      ];
+      if (row.claimOwner !== null) {
+        predicates.push(eq(continuations.claimOwner, row.claimOwner));
+      } else {
+        predicates.push(isNull(continuations.claimOwner));
+      }
+      if (row.claimExpiresAt !== null) {
+        predicates.push(eq(continuations.claimExpiresAt, row.claimExpiresAt));
+      } else if (row.claimedAt !== null) {
+        predicates.push(and(isNull(continuations.claimExpiresAt), eq(continuations.claimedAt, row.claimedAt))!);
+      }
+      const updated = database.db
         .update(continuations)
-        .set({ status: "pending", claimOwner: null, claimedAt: null })
-        .where(eq(continuations.id, row.id))
+        .set({ status: "pending", claimOwner: null, claimedAt: null, claimExpiresAt: null })
+        .where(and(...predicates))
         .run();
+      reaped += updated.changes;
     }
-    return expired.length;
+    return reaped;
   }
 
   function supersede(id: string, reason: string): boolean {
+    // P0-4: Constrain supersede() strictly to eligible nonterminal states so
+    // already-completed or already-superseded rows can never be rewritten.
     const updated = database.db
       .update(continuations)
       .set({
         status: "superseded",
         claimOwner: null,
         claimedAt: null,
+        claimExpiresAt: null,
         feedbackSummary: reason,
         consumedAt: new Date().toISOString(),
       })
-      .where(eq(continuations.id, id))
+      .where(and(
+        eq(continuations.id, id),
+        inArray(continuations.status, ["pending", "claimed", "dispatched", "reconciliation_required"]),
+      ))
       .run();
     return updated.changes > 0;
   }
@@ -553,7 +657,7 @@ export function createContinuationManager(
     id: string;
     expectedSessionId: string;
     expectedClaimOwner?: string;
-  }): { ok: true; status: "consumed" | "already_consumed" } | { ok: false; code: "not_found" | "session_mismatch" | "invalid_status" | "claim_owner_mismatch"; reason: string } {
+  }): { ok: true; status: "consumed" | "already_consumed" } | { ok: false; code: "not_found" | "session_mismatch" | "invalid_status" | "claim_owner_mismatch" | "actionable_requires_resubmission"; reason: string } {
     const row = database.db
       .select()
       .from(continuations)
@@ -565,19 +669,37 @@ export function createContinuationManager(
     if (row.sessionId !== input.expectedSessionId) {
       return { ok: false, code: "session_mismatch", reason: `Continuation ${input.id} belongs to session ${row.sessionId}, not ${input.expectedSessionId}.` };
     }
-    if (row.status === "completed") {
-      return { ok: true, status: "already_consumed" };
-    }
     if (row.status === "superseded" || row.status === "reconciliation_required") {
       return { ok: false, code: "invalid_status", reason: `Continuation ${input.id} is ${row.status} and cannot be marked consumed.` };
     }
-    if (row.status === "claimed" && input.expectedClaimOwner && row.claimOwner && row.claimOwner !== input.expectedClaimOwner) {
-      return { ok: false, code: "claim_owner_mismatch", reason: `Continuation ${input.id} is claimed by ${row.claimOwner}, not ${input.expectedClaimOwner}.` };
+    if (row.status === "completed") {
+      return { ok: true, status: "already_consumed" };
+    }
+    // P0-4: Actionable changes_requested continuations can NEVER be dismissed
+    // by mark_continuation_consumed / completeByTool; they require a linked
+    // replacement submission committed inside the review-workflow transaction.
+    if (row.verdict === "changes_requested") {
+      return {
+        ok: false,
+        code: "actionable_requires_resubmission",
+        reason: `Continuation ${input.id} is an actionable changes_requested correction and cannot be marked consumed without a committed replacement submission.`,
+      };
+    }
+    // Require exact expectedClaimOwner whenever the continuation is claimed.
+    if (row.status === "claimed") {
+      if (!input.expectedClaimOwner || !row.claimOwner || row.claimOwner !== input.expectedClaimOwner) {
+        return {
+          ok: false,
+          code: "claim_owner_mismatch",
+          reason: `Continuation ${input.id} is claimed by ${row.claimOwner ?? "(none)"}, not ${input.expectedClaimOwner ?? "(none)"}.`,
+        };
+      }
     }
     const predicates = [
       eq(continuations.id, input.id),
       eq(continuations.sessionId, input.expectedSessionId),
       eq(continuations.status, row.status),
+      eq(continuations.claimGeneration, row.claimGeneration ?? 0),
     ];
     if (row.status === "claimed" && row.claimOwner) {
       predicates.push(eq(continuations.claimOwner, row.claimOwner));
@@ -596,6 +718,13 @@ export function createContinuationManager(
   }
 
   function markCompleted(id: string): void {
+    const row = database.db.select().from(continuations).where(eq(continuations.id, id)).get();
+    if (!row) return;
+    if (row.verdict === "changes_requested") {
+      throw new Error(
+        `Continuation "${id}" is an actionable changes_requested correction and cannot be completed via markCompleted(); commit a linked replacement submission via completeConsumedContinuation().`,
+      );
+    }
     database.db
       .update(continuations)
       .set({ status: "completed", consumedAt: new Date().toISOString() })
@@ -707,7 +836,7 @@ export function createContinuationManager(
       }
     }
 
-    const now = new Date().toISOString();
+    const now = input.consumedAt ?? new Date().toISOString();
     const predicates = [
       eq(continuations.id, input.continuationId),
       eq(continuations.status, existing.status),
@@ -828,6 +957,14 @@ function rowToContinuation(row: ContinuationRow): Continuation {
     reconciliationDispatchKey: row.reconciliationDispatchKey ?? undefined,
     reconciliationRemoteRunId: row.reconciliationRemoteRunId ?? undefined,
     reconciliationEvidenceJson: row.reconciliationEvidenceJson ?? undefined,
+    targetKind: (row.targetKind as ContinuationTargetKind | null | undefined) ?? undefined,
+    targetOriginId: row.targetOriginId ?? undefined,
+    targetOriginGeneration: row.targetOriginGeneration ?? undefined,
+    sourceSubmissionId: row.sourceSubmissionId ?? undefined,
+    transferId: row.transferId ?? undefined,
+    claimGeneration: row.claimGeneration ?? 0,
+    claimExpiresAt: row.claimExpiresAt ?? undefined,
+    migrationConflictGroup: row.migrationConflictGroup ?? undefined,
   };
 }
 

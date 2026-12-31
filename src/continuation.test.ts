@@ -55,7 +55,26 @@ function testAtomicClaim(): void {
     true,
   );
   assert.equal(m.get(first!.id)?.status, "dispatched");
-  m.markCompleted(first!.id);
+  assert.throws(
+    () => m.markCompleted(first!.id),
+    /actionable changes_requested/,
+    "P0-4: actionable changes_requested continuations cannot be dismissed via generic markCompleted()",
+  );
+  const completed = m.completeConsumedContinuation({
+    continuationId: first!.id,
+    expectedStatus: "dispatched",
+    expectedFeedbackId: "wssub_test",
+    expectedSessionId: "wsess_test",
+    producerRunId: "run-a",
+    resultingSubmissionId: "wssub_replacement",
+  });
+  assert.equal(completed.ok, true);
+  assert.equal(m.get(first!.id)?.status, "completed");
+  assert.equal(
+    m.supersede(first!.id, "late supersede must not overwrite completed row"),
+    false,
+    "P0-4: supersede() must refuse already-completed rows",
+  );
   assert.equal(m.get(first!.id)?.status, "completed");
   m.close();
 }

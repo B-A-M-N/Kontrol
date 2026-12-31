@@ -135,7 +135,7 @@ try {
     } catch { /* best-effort diagnostic */ }
     const tarballBytes = statSync(tarball).size;
     console.log(
-      `[package-release] install env: platform=${process.platform} node=${process.version} npm=${npmVersion} tarballBytes=${tarballBytes}`,
+      `[package-release] install env: platform=${process.platform} node=${process.version} npm=${npmVersion} tarballBytes=${tarballBytes} tmpDir=${tmp}`,
     );
 
     const npmCacheDir = join(tmp, "npm-cache");

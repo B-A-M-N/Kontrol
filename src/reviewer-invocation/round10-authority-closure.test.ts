@@ -369,7 +369,6 @@ try {
       continuations.markDelivered({ id: cont.id, expectedStatus: "claimed", claimOwner: "worker-r10", targetRunId: runId }),
       true,
     );
-    continuations.markCompleted(cont.id);
 
     // Round 2 submission
     writeFileSync(join(repoDir, "src", "app.ts"), "export const n = 2;\n", "utf8");
@@ -383,6 +382,7 @@ try {
       changedFiles: snap2.files,
       message: "R10 round 2",
       producer: { runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
+      continuationBinding: { continuationId: cont.id, feedbackId: cont.reviewId, workSessionId: session.id, producerRunId: runId, expectedStatus: "dispatched" },
     });
     const claim2 = claims.claim({ principalRole: "reviewer", authenticatedPrincipalId: "rev-r10", connectionContext: reviewerConn });
     assert.equal(claim2.ok, true);

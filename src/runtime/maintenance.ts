@@ -59,10 +59,22 @@ export interface MaintenanceDeps {
   managedWorktreeGc?: () => Promise<{ removed: number; retained: number; failed: number }>;
   /** Prune unreferenced, completed migration backups after retention. */
   pruneDeploymentBackups?: () => string[];
+  /** K166-20: Recurring bounded admission reservation recovery & event replay. */
+  admissionRecovery?: {
+    runPass(): {
+      resumed: number;
+      compensated: number;
+      reconciled: number;
+      cleanupPending: number;
+      inconsistent: number;
+      eventDeliveryFailures: number;
+      errors: string[];
+    };
+  };
 }
 
 export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
-  const { config, db, workSessions, approvalRequests, eventStore, mutationReceipts, reviewCheckpoints, managedWorktreeGc, pruneDeploymentBackups, onApprovalExpired, presentationRecovery, approvalExpiry, pruneSurfaceEvents } = deps;
+  const { config, db, workSessions, approvalRequests, eventStore, mutationReceipts, reviewCheckpoints, managedWorktreeGc, pruneDeploymentBackups, onApprovalExpired, presentationRecovery, approvalExpiry, pruneSurfaceEvents, admissionRecovery } = deps;
   const reportMaintenanceFailure = (scope: string, error: unknown, fields: Record<string, unknown> = {}) => {
     const detail = error instanceof Error ? error.message : String(error);
     logEvent(config.logging, "error", "maintenance_failure", { scope, detail, ...fields });
@@ -198,6 +210,7 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
     let runtimeReconciliationDone = false;
     let approvalExpiryDone = false;
     let presentationRecoveryDone = !presentationRecovery;
+    let admissionRecoveryDone = !admissionRecovery;
     let mutationReceiptReconciliationDone = false;
     let telemetryIngressPruningDone = false;
     let snapshotGcDone = false;
@@ -304,6 +317,25 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
             setImmediate(step);
             return;
           }
+        }
+
+        // K166-20: Recurring bounded admission recovery reuses this single
+        // lifecycle-managed maintenance loop (no overlapping runs, clean stop).
+        if (!admissionRecoveryDone) {
+          admissionRecoveryDone = true;
+          try {
+            const rec = admissionRecovery!.runPass();
+            if (rec.errors.length > 0 || rec.inconsistent > 0 || rec.eventDeliveryFailures > 0) {
+              const detail = `admission recovery incomplete (inconsistent=${rec.inconsistent}, cleanupPending=${rec.cleanupPending}, replayFailures=${rec.eventDeliveryFailures}): ${rec.errors.slice(0, 3).join("; ")}`;
+              maintenanceStats.lastError = detail;
+              reportMaintenanceFailure("admission_recovery", detail);
+            }
+          } catch (error) {
+            maintenanceStats.lastError = error instanceof Error ? error.message : String(error);
+            reportMaintenanceFailure("admission_recovery", error);
+          }
+          setImmediate(step);
+          return;
         }
 
         // K-001: prune observed-surface evidence beyond its recency window.

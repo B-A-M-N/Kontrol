@@ -45,6 +45,7 @@ export interface BridgeConfig {
   workspaces: WorkspaceRegistry;
   workSessions: WorkSessionManager;
   reviewCheckpoints: ReviewCheckpointManager;
+  processSessions?: import("../process-sessions.js").ProcessSessionManager;
   agentRegistry: AgentRegistryManager;
   eventStore: EventStore;
   continuationManager: ContinuationManager;

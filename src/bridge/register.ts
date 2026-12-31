@@ -24,6 +24,7 @@ import { registerWorkResultTools } from "./work-result-tools.js";
 import { registerWebUiProjectTools } from "./webui-project-tools.js";
 import { registerParticipantTools } from "../participants/tools.js";
 import { registerInvocationReviewerTools } from "./invocation-reviewer-tools.js";
+import { registerOriginOperatorTools, registerOriginReturnTools } from "./origin-return-tools.js";
 
 /**
  * Front slice: the ChatGPT-facing workflow (sessions, dispatch, messaging,
@@ -71,6 +72,7 @@ export function registerBridgeToolsFront(server: McpServer, config: BridgeConfig
   registerWorkResultTools(guarded, config);
   registerEventTools(guarded, config);
   registerReviewTools(guarded, config);
+  registerOriginReturnTools(guarded, config);
   registerWebUiSupervisorTools(guarded, config);
 }
 
@@ -91,6 +93,7 @@ export function registerBridgeToolsBack(server: McpServer, config: BridgeConfig)
   registerWebUiProjectTools(guarded, config);
   registerParticipantTools(guarded, config);
   registerInvocationReviewerTools(guarded, config);
+  registerOriginOperatorTools(guarded, config);
 }
 
 export function registerBridgeTools(server: McpServer, config: BridgeConfig): void {

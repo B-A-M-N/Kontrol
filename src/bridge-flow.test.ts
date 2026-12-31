@@ -775,15 +775,12 @@ try {
     const fbRes = await callReviewer("provide_review_feedback", { sessionId, verdict: "changes_requested", comments: "fix the bug" });
     assert.equal(workSessions.get(sessionId)!.status, "changes_requested");
 
+    // Read-only await_review_feedback does not mutate the continuation;
+    // the continuation stays pending until consumed by the resumed submit.
     assert.equal(
       continuationManager.listPending().filter((c) => c.sessionId === sessionId).length,
-      0,
-      "live waiter claims the continuation immediately",
-    );
-    assert.equal(
-      continuationManager.listForSession(sessionId).filter((c) => c.status === "claimed").length,
       1,
-      "claimed continuation is not completed before resubmission",
+      "read-only live waiter leaves continuation pending until resubmission",
     );
 
     // Dispatcher tick while a live waiter is parked -> NO duplicate dispatch.
@@ -795,8 +792,8 @@ try {
     assert.equal(res.structuredContent.status, "feedback_ready");
     assert.equal(res.structuredContent.feedback.verdict, "changes_requested");
     const continuationId = res.structuredContent.feedback.continuationId;
-    assert.ok(continuationId, "await returns the claimed continuation id");
-    assert.equal(continuationManager.get(continuationId)!.status, "claimed");
+    assert.ok(continuationId, "await returns the pending continuation id");
+    assert.equal(continuationManager.get(continuationId)!.status, "pending");
     const continuation = continuationManager.get(continuationId)!;
     const promptRes = await callWorker("get_continuation_prompt", { feedbackEventId: continuation.feedbackEventId });
     assert.ok(!promptRes.isError, "continuation prompt loads by feedback event id");
@@ -1459,16 +1456,33 @@ try {
     assert.equal(continuationManager.get(legacy.id)?.status, "dispatched");
   }
 
-  // ── Scenario 2e: genuine dead letters emit attention and require reviewer redrive ──
+  // ── Scenario 2e: genuine ACP dead letters emit attention and require reviewer redrive;
+  //               untyped legacy_unknown continuations with no ACP run quarantine without ACP calls ──
   {
+    // 2e-a: Genuine bound ACP run that fails 3 times dead-letters and emits attention.
     const sessionId = createSession();
+    agentRegistry.createRun({
+      agentName: "cli-coding-agent",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "cli-coding-agent")?.id,
+      workspaceSessionId: WS,
+      workSessionId: sessionId,
+      inputPreview: "genuine failing ACP continuation",
+      status: "running",
+    });
     await callWorker("submit_for_review", { sessionId });
     await callReviewer("provide_review_feedback", { sessionId, verdict: "changes_requested", comments: "Please address the reviewed issue before resubmitting." });
     const continuation = continuationManager.listForSession(sessionId).find((c) => c.status === "pending");
     assert.ok(continuation, "changes_requested creates a pending continuation for dead-letter test");
+    assert.equal(continuation.targetKind, "acp_attempt", "bound ACP session tags continuation as acp_attempt");
 
+    const failingAcpConfig: BridgeConfig = {
+      ...config,
+      resumeAgent: async () => {
+        throw new Error("Simulated persistent ACP adapter failure");
+      },
+    };
     for (let i = 0; i < 3; i++) {
-      await runContinuationTick(config);
+      await runContinuationTick(failingAcpConfig);
       db.sqlite
         .prepare("update dispatch_outbox set available_at = ? where aggregate_id = ? and status = 'pending'")
         .run("2000-01-01T00:00:00.000Z", continuation.id);
@@ -1481,7 +1495,7 @@ try {
     assert.ok(eventStore.getEventsForSession(sessionId).some((event) => event.type === "continuation.dispatch_attention"),
       "a genuine continuation dead letter emits a durable reviewer attention event");
 
-    await runContinuationTick(config);
+    await runContinuationTick(failingAcpConfig);
     const rowCount = db.sqlite
       .prepare("select count(*) as count from dispatch_outbox where aggregate_id = ?")
       .get(continuation.id) as { count: number };
@@ -1498,6 +1512,30 @@ try {
     assert.equal(redriven.attemptCount, 0, "reviewer redrive resets the claim counter");
     assert.ok(eventStore.getEventsForSession(sessionId).some((event) => event.type === "continuation.redriven"),
       "redrive is recorded as a durable workspace event");
+
+    // Drain the redriven ACP continuation from 2e-a cleanly before starting 2e-b.
+    await runContinuationTick(config);
+
+    // 2e-b: Untyped legacy_unknown continuation with NO ACP run quarantines cleanly
+    // with 0 ACP calls, 1 durable operator alert, and no retry spam.
+    const orphanSessionId = createSession();
+    await callWorker("submit_for_review", { sessionId: orphanSessionId });
+    await callReviewer("provide_review_feedback", { sessionId: orphanSessionId, verdict: "changes_requested", comments: "Orphan legacy session test." });
+    const orphanCont = continuationManager.listForSession(orphanSessionId).find((c) => c.status === "pending");
+    assert.ok(orphanCont, "orphan session creates pending continuation");
+    assert.equal(orphanCont.targetKind, "legacy_unknown", "session without ACP run or MCP origin tags legacy_unknown");
+    let unexpectedAcpCalls = 0;
+    const spyConfig: BridgeConfig = {
+      ...config,
+      resumeAgent: async () => {
+        unexpectedAcpCalls += 1;
+      },
+    };
+    await runContinuationTick(spyConfig);
+    await runContinuationTick(spyConfig);
+    assert.equal(unexpectedAcpCalls, 0, "legacy_unknown continuation never invokes ACP adapter");
+    const quarantineEvents = eventStore.getEventsForSession(orphanSessionId).filter((e) => e.type === "continuation.quarantined");
+    assert.equal(quarantineEvents.length, 1, "legacy_unknown emits exactly one durable continuation.quarantined alert (no retry spam)");
   }
 
   // ── Scenario 3: stale feedback is not replayed ──
@@ -2290,8 +2328,10 @@ try {
     await runContinuationTick({ ...config, resumeAgent: undefined });
     assert.equal(receivedRuns.length, before, "missing provenance does not fallback-dispatch to cli-coding-agent");
     assert.ok(
-      eventStore.getEventsForSession(sessionId).some((event) => event.type === "continuation.dispatch_failed"),
-      "missing provenance emits a dispatch_failed event",
+      eventStore.getEventsForSession(sessionId).some((event) =>
+        event.type === "continuation.quarantined" || event.type === "continuation.dispatch_failed",
+      ),
+      "missing provenance emits a durable quarantine or dispatch_failed event",
     );
     assert.equal(
       continuationManager.listPending().filter((c) => c.sessionId === sessionId).length,
@@ -2396,9 +2436,21 @@ try {
     const boundB = fakeServer();
     registerBridgeTools(boundB as any, { ...config, principalRole: "worker", connectionWorkSessionId: sessionB } as BridgeConfig);
     const callBoundB = (name: string, args: any) => boundB.handlers.get(name)!(args);
-    const ownConsume = await callBoundB("mark_continuation_consumed", { continuationId: contB.id });
-    assert.ok(!ownConsume.isError, "worker bound to B can consume B's continuation");
-    assert.equal(continuationManager.get(contB.id)!.status, "completed");
+    // P0-4: even the owning worker cannot dismiss an actionable changes_requested
+    // continuation via mark_continuation_consumed — it must commit a replacement submission.
+    const ownConsumeActionable = await callBoundB("mark_continuation_consumed", { continuationId: contB.id });
+    assert.ok(ownConsumeActionable.isError, "actionable changes_requested cannot be dismissed via mark_continuation_consumed");
+    assert.equal(continuationManager.get(contB.id)!.status, "pending");
+    // Non-actionable legacy continuations remain consumable by the owning bound worker.
+    const nonActionableB = continuationManager.create({
+      sessionId: sessionB,
+      reviewId: "fb-non-actionable-b",
+      feedbackEventId: "evt-non-actionable-b",
+      verdict: "approve",
+    });
+    const ownConsumeNonActionable = await callBoundB("mark_continuation_consumed", { continuationId: nonActionableB.id });
+    assert.ok(!ownConsumeNonActionable.isError, "worker bound to B can consume non-actionable continuation");
+    assert.equal(continuationManager.get(nonActionableB.id)!.status, "completed");
   }
 
   // ── Scenario 12b: F02 — message delivery/consumption requires a bound worker ──

@@ -123,6 +123,16 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
       auditCoverage: parseAuditCoverage(row.auditCoverageJson),
       lastConsumedFeedbackId: row.lastConsumedFeedbackId ?? undefined,
       lastConsumedReviewEpoch: row.lastConsumedReviewEpoch ?? 0,
+      requiredReviewTarget: (row.requiredReviewTarget as WorkSession["requiredReviewTarget"] | null | undefined) ?? undefined,
+      requiredRouteId: row.requiredRouteId ?? undefined,
+      requiredRouteTransport: row.requiredRouteTransport ?? undefined,
+      requiredRouteProvider: row.requiredRouteProvider ?? undefined,
+      requiredRouteOwnerPrincipalId: row.requiredRouteOwnerPrincipalId ?? undefined,
+      requiredRoutePresetId: row.requiredRoutePresetId ?? undefined,
+      requiredRoutePresetRevision: row.requiredRoutePresetRevision ?? undefined,
+      authorOriginId: row.authorOriginId ?? undefined,
+      activeOriginId: row.activeOriginId ?? undefined,
+      activeOriginGeneration: row.activeOriginGeneration ?? undefined,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       latestSubmission,
@@ -136,9 +146,30 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
     /** Hydrate a raw row into the enriched WorkSession projection. */
     enrichSession,
 
-    create(input: { workspaceSessionId: string; submittedBy: string; title?: string; completionPolicy?: CompletionPolicy; workflowMode?: "direct" | "kontrol_enforced"; ownerContextId?: string; principalId?: string; taskKind?: WorkSessionTaskKind; taskContract?: WorkSessionTaskContract }): WorkSession {
+    create(input: {
+      workspaceSessionId: string;
+      submittedBy: string;
+      title?: string;
+      initialStatus?: "in_progress" | "drafting";
+      completionPolicy?: CompletionPolicy;
+      workflowMode?: "direct" | "kontrol_enforced";
+      ownerContextId?: string;
+      principalId?: string;
+      taskKind?: WorkSessionTaskKind;
+      taskContract?: WorkSessionTaskContract;
+      requiredReviewTarget?: "webui" | "native_reviewer";
+      requiredRouteId?: string;
+      requiredRouteTransport?: string;
+      requiredRouteProvider?: string;
+      requiredRouteOwnerPrincipalId?: string;
+      requiredRoutePresetId?: string;
+      requiredRoutePresetRevision?: number;
+      authorOriginId?: string;
+      activeOriginId?: string;
+      activeOriginGeneration?: number;
+    }): WorkSession {
       const now = new Date().toISOString();
-      return db.sqlite.transaction(() => {
+      const createInner = (): WorkSession => {
         const workspace = db.sqlite.prepare("select status from workspace_sessions where id = ?")
           .get(input.workspaceSessionId) as { status: string } | undefined;
         if (!workspace || workspace.status !== "active") {
@@ -160,7 +191,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           id: `wsess_${randomUUID()}`,
           projectId,
           workspaceSessionId: input.workspaceSessionId,
-          status: "in_progress",
+          status: input.initialStatus ?? "in_progress",
           ...normalizeWorkSessionPolicy(input),
           reviewEpoch: 0,
           submittedBy: input.submittedBy,
@@ -172,6 +203,16 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           auditCoverage: initialAuditCoverage,
           lastConsumedFeedbackId: undefined,
           lastConsumedReviewEpoch: 0,
+          requiredReviewTarget: input.requiredReviewTarget,
+          requiredRouteId: input.requiredRouteId,
+          requiredRouteTransport: input.requiredRouteTransport,
+          requiredRouteProvider: input.requiredRouteProvider,
+          requiredRouteOwnerPrincipalId: input.requiredRouteOwnerPrincipalId,
+          requiredRoutePresetId: input.requiredRoutePresetId,
+          requiredRoutePresetRevision: input.requiredRoutePresetRevision,
+          authorOriginId: input.authorOriginId,
+          activeOriginId: input.activeOriginId ?? input.authorOriginId,
+          activeOriginGeneration: input.activeOriginGeneration,
           createdAt: now,
           updatedAt: now,
           lifecycle: "pending",
@@ -200,13 +241,125 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
             auditCoverageJson: initialAuditCoverage ? JSON.stringify(initialAuditCoverage) : null,
             lastConsumedFeedbackId: null,
             lastConsumedReviewEpoch: 0,
+            requiredReviewTarget: session.requiredReviewTarget ?? null,
+            requiredRouteId: session.requiredRouteId ?? null,
+            requiredRouteTransport: session.requiredRouteTransport ?? null,
+            requiredRouteProvider: session.requiredRouteProvider ?? null,
+            requiredRouteOwnerPrincipalId: session.requiredRouteOwnerPrincipalId ?? null,
+            requiredRoutePresetId: session.requiredRoutePresetId ?? null,
+            requiredRoutePresetRevision: session.requiredRoutePresetRevision ?? null,
+            authorOriginId: session.authorOriginId ?? null,
+            activeOriginId: session.activeOriginId ?? null,
+            activeOriginGeneration: session.activeOriginGeneration ?? null,
             createdAt: session.createdAt,
             updatedAt: session.updatedAt,
           })
           .run();
 
         return session;
-      }).immediate();
+      };
+      return db.sqlite.inTransaction ? createInner() : db.sqlite.transaction(createInner).immediate();
+    },
+
+    updateOriginBinding(
+      id: string,
+      input: {
+        authorOriginId?: string;
+        activeOriginId: string;
+        activeOriginGeneration: number;
+      },
+    ): void {
+      const now = new Date().toISOString();
+      const row = db.db.select({ authorOriginId: workSessions.authorOriginId }).from(workSessions).where(eq(workSessions.id, id)).get();
+      if (!row) throw new Error(`Unknown work session: ${id}`);
+      // Author origin is immutable once set (P0-2).
+      const nextAuthor = row.authorOriginId ?? input.authorOriginId ?? input.activeOriginId;
+      db.db.update(workSessions)
+        .set({
+          authorOriginId: nextAuthor,
+          activeOriginId: input.activeOriginId,
+          activeOriginGeneration: input.activeOriginGeneration,
+          updatedAt: now,
+        })
+        .where(eq(workSessions.id, id))
+        .run();
+    },
+
+    adoptReviewContract(
+      id: string,
+      input: {
+        completionPolicy: CompletionPolicy;
+        workflowMode: "direct" | "kontrol_enforced";
+        requiredReviewTarget?: "webui" | "native_reviewer";
+        requiredRouteId?: string;
+        requiredRouteTransport?: string;
+        requiredRouteProvider?: string;
+        requiredRouteOwnerPrincipalId?: string;
+        requiredRoutePresetId?: string;
+        requiredRoutePresetRevision?: number;
+        taskKind?: WorkSessionTaskKind;
+        taskContract?: WorkSessionTaskContract;
+        baselineSnapshotKind?: string;
+        baselineSnapshotRef?: string;
+      },
+    ): WorkSession {
+      const now = new Date().toISOString();
+      const runInner = (): WorkSession => {
+        const row = db.db.select().from(workSessions).where(eq(workSessions.id, id)).get();
+        if (!row) throw new Error(`Unknown work session: ${id}`);
+        if (row.status !== "in_progress") {
+          throw new Error(`Work session ${id} is ${row.status}; adoption requires status='in_progress'.`);
+        }
+        // Corrective Review C: Never allow adoption of an already-enforced
+        // session to weaken its requiredReviewTarget or drop its requiredRouteId.
+        if (row.workflowMode === "kontrol_enforced") {
+          if (row.requiredReviewTarget === "webui" && input.requiredReviewTarget && input.requiredReviewTarget !== "webui") {
+            throw new Error(`Work session ${id} already enforces reviewTarget='webui'; adoption cannot downgrade it to '${input.requiredReviewTarget}'.`);
+          }
+          if (row.requiredRouteId && input.requiredRouteId && input.requiredRouteId !== row.requiredRouteId) {
+            throw new Error(`Work session ${id} is already bound to required route ${row.requiredRouteId}; adoption cannot replace it.`);
+          }
+        }
+        const updated = db.sqlite.prepare(`
+          update work_sessions
+             set completion_policy = ?,
+                 workflow_mode = ?,
+                 required_review_target = ?,
+                 required_route_id = ?,
+                 required_route_transport = ?,
+                 required_route_provider = ?,
+                 required_route_owner_principal_id = ?,
+                 required_route_preset_id = ?,
+                 required_route_preset_revision = ?,
+                 task_kind = ?,
+                 task_contract_json = ?,
+                 baseline_snapshot_kind = coalesce(baseline_snapshot_kind, ?),
+                 baseline_snapshot_ref = coalesce(baseline_snapshot_ref, ?),
+                 updated_at = ?
+           where id = ? and status = 'in_progress'
+        `).run(
+          input.completionPolicy,
+          input.workflowMode,
+          input.requiredReviewTarget ?? row.requiredReviewTarget ?? null,
+          input.requiredRouteId ?? row.requiredRouteId ?? null,
+          input.requiredRouteTransport ?? row.requiredRouteTransport ?? null,
+          input.requiredRouteProvider ?? row.requiredRouteProvider ?? null,
+          input.requiredRouteOwnerPrincipalId ?? row.requiredRouteOwnerPrincipalId ?? null,
+          input.requiredRoutePresetId ?? row.requiredRoutePresetId ?? null,
+          input.requiredRoutePresetRevision ?? row.requiredRoutePresetRevision ?? null,
+          input.taskKind ?? row.taskKind ?? null,
+          input.taskContract ? JSON.stringify(input.taskContract) : row.taskContractJson,
+          input.baselineSnapshotKind ?? null,
+          input.baselineSnapshotRef ?? null,
+          now,
+          id,
+        );
+        if (updated.changes !== 1) {
+          throw new Error(`Work session ${id} changed concurrently before adoption could commit.`);
+        }
+        return enrichSession(db.db.select().from(workSessions).where(eq(workSessions.id, id)).get()!);
+      };
+      return db.sqlite.inTransaction ? runInner() : db.sqlite.transaction(runInner).immediate();
     },
 
     get(id: string): WorkSession | undefined {

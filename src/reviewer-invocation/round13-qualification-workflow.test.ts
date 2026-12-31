@@ -542,12 +542,12 @@ try {
       continuations.markDelivered({ id: cont.id, expectedStatus: "claimed", claimOwner: "worker-r13", targetRunId: runRow.runId }),
       true,
     );
-    continuations.markCompleted(cont.id);
 
     writeFileSync(join(repoDir, "qualification-marker.txt"), "version=2\n", "utf8");
     const snap2 = await checkpoints.reviewChanges({ workspaceId: ws.id, root: ws.root, since: "workspace_open" });
     const sub2 = await reviewWorkflow.submitForReview({
       workSessionId,
+      continuationBinding: { continuationId: cont.id, feedbackId: cont.reviewId, workSessionId, producerRunId: runRow.runId, expectedStatus: "dispatched" },
       diff: snap2.patch,
       diffSha256: createHash("sha256").update(snap2.patch).digest("hex"),
       snapshotKind: snap2.snapshotKind,
@@ -832,7 +832,6 @@ try {
 
     const cont = continuations.claim("worker-r13-wh", { sessionId: whSession.id })!;
     continuations.markDelivered({ id: cont.id, expectedStatus: "claimed", claimOwner: "worker-r13-wh", targetRunId: runId });
-    continuations.markCompleted(cont.id);
 
     writeFileSync(join(repoDir, "wh-test.txt"), "v2\n", "utf8");
     const snap2 = await checkpoints.reviewChanges({ workspaceId: ws.id, root: ws.root, since: "workspace_open" });
@@ -845,6 +844,7 @@ try {
       changedFiles: snap2.files,
       message: "WH Round 2",
       producer: { runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
+      continuationBinding: { continuationId: cont.id, feedbackId: cont.reviewId, workSessionId: whSession.id, producerRunId: runId, expectedStatus: "dispatched" },
     });
     const inv2 = invocations.listByWorkSession(whSession.id).find((i) => i.submissionId === sub2.submissionId)!;
     assert.equal((await whBroker.dispatch(inv2.id)).outcome.status, "accepted");

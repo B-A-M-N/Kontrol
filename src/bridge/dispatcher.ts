@@ -24,6 +24,9 @@ import { reconcileHandoffContinuations } from "./handoff-reconciliation.js";
 import { enqueueReadyContinuations } from "./continuation-claims.js";
 import { tryDispatchPeerContinuation } from "./peer-continuation.js";
 import { dispatchAcpContinuation } from "./acp-continuation.js";
+import { createOriginReturnInboxStore } from "../mcp-origin/return-inbox-store.js";
+import { isMigrationConflictBlocked } from "../mcp-origin/migration-conflicts.js";
+import { isSessionAdmissionCleanupPending } from "../mcp-origin/admission-reservations.js";
 
 const DISPATCH_BLOCKED_SESSION_STATUSES = new Set([...TERMINAL_STATUSES, "cancelling"]);
 
@@ -106,64 +109,248 @@ export async function runContinuationTick(
   // mid-dispatch), so they are not stranded forever.
   config.continuationManager.reapExpiredClaims(DEFAULT_CLAIM_LEASE_MS);
   config.dispatchOutbox?.reapExpiredClaims(DEFAULT_CLAIM_LEASE_MS);
+  // P0-3 #3: Reconcile actionable MCP-origin continuations, repair any missing
+  // durable inbox projection (even if an older outbox event was completed),
+  // reap expired origin editing claims, and quarantine legacy_unknown targets.
+  const originInbox = config.db ? createOriginReturnInboxStore(config.db) : undefined;
+  originInbox?.reconcileActionableContinuations();
 
   const dispatchContinuation = async (
     cont: Continuation,
     outboxEvent?: DispatchOutboxEvent,
   ): Promise<"completed" | "deferred" | "failed"> => {
-      // A live agent is already parked on await_review_feedback for this session:
-      // the feedback event will wake it directly. Do NOT spawn a second worker.
-      const handoff = latestHandoff(config, cont.sessionId);
-      const handoffPayload = handoff?.payload as Record<string, unknown> | undefined;
-      if (liveWaiters.has(cont.sessionId)) {
-        // A committed handoff means the live waiter belongs to the current
-        // destination worker. Later review feedback should wake that worker
-        // normally; recording quiescing_source here would regress the durable
-        // handoff and make its next wait look like an uncommitted transfer.
-        if (handoff && handoffPayload?.toAgent && handoffState(config, cont.sessionId, handoffPayload.transferId) !== "committed") {
-          recordHandoffState(config, cont.sessionId, handoff, "quiescing_source", "Waiting for the source worker's handoff signal and waiter shutdown.");
-          return "deferred";
-        }
-        if (outboxEvent) config.dispatchOutbox?.markCompleted(claimOf(outboxEvent));
-        return "completed";
-      }
-
       const session = config.workSessions.get(cont.sessionId);
       if (!session) {
-        outboxEvent ? config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
         return "completed";
       }
       if (DISPATCH_BLOCKED_SESSION_STATUSES.has(session.status)) {
         supersedeContinuation(config, cont.id, cont.sessionId, `session is ${session.status}`);
-        outboxEvent ? config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
         return "completed";
+      }
+
+      // K166-09 (NC-22): Quarantine sessions with unresolved admission cleanup_pending.
+      if (config.db && isSessionAdmissionCleanupPending(config.db, cont.sessionId)) {
+        const alreadyAlerted = config.eventStore.getEventsForSession(cont.sessionId)
+          .some((e) => e.type === "continuation.admission_cleanup_pending" && (e.payload as { continuationId?: unknown }).continuationId === cont.id);
+        if (!alreadyAlerted) {
+          config.eventStore.appendEvent({
+            type: "continuation.admission_cleanup_pending",
+            sessionId: cont.sessionId,
+            payload: {
+              continuationId: cont.id,
+              reason: "Work session has an unresolved cleanup_pending admission reservation; dispatch refused until recovery completes.",
+            },
+          });
+        }
+        if (outboxEvent) {
+          config.dispatchOutbox?.markSuspended(
+            claimOf(outboxEvent),
+            "admission_cleanup_pending: awaiting admission recovery completion",
+          );
+        }
+        return "deferred";
+      }
+
+      // Corrective Review 95884e88 Item 2: Universal migration-conflict quarantine
+      // BEFORE target selection across EVERY dispatcher (MCP, ACP, peer_pull,
+      // participant, legacy_unknown). Suspend affected outbox rows (never mark
+      // completed!) and emit ONE durable alert per quarantined continuation.
+      const conflictBlocked = Boolean(cont.migrationConflictGroup)
+        || (config.db ? isMigrationConflictBlocked(config.db, { sessionId: cont.sessionId, continuationId: cont.id }) : false);
+      if (conflictBlocked) {
+        const alreadyAlerted = config.eventStore.getEventsForSession(cont.sessionId)
+          .some((e) => e.type === "continuation.migration_conflict_blocked" && (e.payload as { continuationId?: unknown }).continuationId === cont.id);
+        if (!alreadyAlerted) {
+          config.eventStore.appendEvent({
+            type: "continuation.migration_conflict_blocked",
+            sessionId: cont.sessionId,
+            payload: {
+              continuationId: cont.id,
+              reviewId: cont.reviewId,
+              conflictGroup: cont.migrationConflictGroup ?? null,
+              reason: "Unresolved duplicate-continuation migration conflict; dispatch suspended pending owner_reconcile_migration_conflict.",
+            },
+          });
+        }
+        if (outboxEvent) {
+          config.dispatchOutbox?.markSuspended(
+            claimOf(outboxEvent),
+            "migration_conflict_blocked: awaiting owner_reconcile_migration_conflict",
+          );
+        }
+        return "deferred";
+      }
+
+      // P0-3 #2 + Corrective Review E: Exhaustive durable target dispatch
+      // BEFORE any live-waiter shortcut or ACP fallback.
+      //  - `mcp_origin` NEVER queries or invokes `config.agentRegistry`.
+      //  - `peer_pull` and `participant` NEVER fall through to ACP.
+      //  - `legacy_unknown` without an ACP run quarantines once with an
+      //    operator alert and zero retry spam.
+      const effectiveTargetKind = cont.targetKind === "legacy_unknown"
+        ? (config.scheduledJobs?.getByWorkSessionId(cont.sessionId)?.dispatchTarget.kind === "peer_pull"
+            ? "peer_pull"
+            : "legacy_unknown")
+        : cont.targetKind
+          ?? (session.activeOriginId && !config.agentRegistry.getRunByWorkSessionId(cont.sessionId)
+            ? "mcp_origin"
+            : config.scheduledJobs?.getByWorkSessionId(cont.sessionId)?.dispatchTarget.kind === "peer_pull"
+              ? "peer_pull"
+              : config.agentRegistry.getRunByWorkSessionId(cont.sessionId)
+                ? "acp_attempt"
+                : "legacy_unknown");
+
+      switch (effectiveTargetKind) {
+        case "mcp_origin": {
+          const destOriginId = cont.targetOriginId ?? session.activeOriginId ?? session.authorOriginId;
+          const destGen = cont.targetOriginGeneration ?? session.activeOriginGeneration ?? 1;
+          if (!originInbox || !destOriginId) {
+            if (outboxEvent) {
+              config.dispatchOutbox?.markFailed(claimOf(outboxEvent), "MCP origin inbox or destination origin unavailable.", 10_000);
+            }
+            return "failed";
+          }
+          // Atomically ensure durable inbox item exists BEFORE waking anyone.
+          originInbox.enqueueContinuationDelivery({
+            workSessionId: cont.sessionId,
+            workspaceSessionId: session.workspaceSessionId,
+            continuationId: cont.id,
+            feedbackId: cont.reviewId,
+            sourceSubmissionId: cont.sourceSubmissionId,
+            reviewEpoch: cont.reviewEpoch,
+            verdict: cont.verdict,
+            destinationOriginId: destOriginId,
+            destinationGeneration: destGen,
+            transferId: cont.transferId,
+            allowedNextActions: cont.allowedNextActions,
+            requiredActions: cont.requiredActions,
+            promptRef: cont.id,
+            reviewedDiffHash: cont.reviewedDiffHash,
+            summaryText: cont.feedbackSummary,
+          });
+          // Corrective Review 95884e88 Item 6: Do NOT record a verified external
+          // wake success merely because a live waiter is connected; wake receipts
+          // belong only to authenticated host wake transport delivery.
+          return "completed";
+        }
+
+        case "legacy_unknown": {
+          const legacyRun = config.agentRegistry.getRunByWorkSessionId(cont.sessionId);
+          if (!legacyRun) {
+            // Quarantined pre-migration target with no ACP run: NEVER invoke ACP
+            // or guess an MCP author from display labels. Emit ONE durable
+            // operator alert and settle the outbox without retry spam.
+            const alreadyAlerted = config.eventStore.getEventsForSession(cont.sessionId)
+              .some((e) => e.type === "continuation.quarantined" && (e.payload as { continuationId?: unknown }).continuationId === cont.id);
+            if (!alreadyAlerted) {
+              config.eventStore.appendEvent({
+                type: "continuation.quarantined",
+                sessionId: cont.sessionId,
+                payload: {
+                  continuationId: cont.id,
+                  reviewId: cont.reviewId,
+                  reason: "legacy_unknown continuation has no bound ACP run or MCP origin; quarantined for owner reconciliation.",
+                },
+              });
+            }
+            return "completed";
+          }
+          // Pre-v165 continuation that DOES have a correlated ACP run falls
+          // through to the explicit ACP dispatch block below.
+          break;
+        }
+
+        case "participant": {
+          // Federated participants pull & acknowledge their own continuations
+          // via the participant protocol. NEVER fall through to ACP.
+          if (outboxEvent) {
+            config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, "Participant-targeted continuation awaits participant pull/acknowledgement.");
+          }
+          return "deferred";
+        }
+
+        case "peer_pull": {
+          // Scheduled peer-pull continuations NEVER fall through to ACP.
+          if (liveWaiters.has(cont.sessionId)) {
+            if (outboxEvent) {
+              config.dispatchOutbox?.release(claimOf(outboxEvent), 5_000, "Live waiter active; deferring peer_pull outbox.");
+            }
+            return "deferred";
+          }
+          const claimedPeer = config.continuationManager.claim(dispatcherId, { id: cont.id });
+          if (!claimedPeer) return "deferred";
+          const peerSession = config.workSessions.get(claimedPeer.sessionId);
+          if (!peerSession || DISPATCH_BLOCKED_SESSION_STATUSES.has(peerSession.status)) {
+            const reason = peerSession ? `session is ${peerSession.status}` : "session not found";
+            supersedeContinuation(config, claimedPeer.id, claimedPeer.sessionId, reason);
+            return "completed";
+          }
+          if (claimedPeer.verdict !== "changes_requested") {
+            config.continuationManager.completeClaimedNonActionable({ id: claimedPeer.id, claimOwner: dispatcherId });
+            return "completed";
+          }
+          const peerAttempt = await tryDispatchPeerContinuation(ctx, claimedPeer, outboxEvent);
+          if (peerAttempt.handled) return peerAttempt.outcome;
+          // Never fall through to ACP on an unhandled peer_pull target.
+          config.continuationManager.release(dispatcherId, { id: claimedPeer.id });
+          if (outboxEvent) {
+            config.dispatchOutbox?.release(claimOf(outboxEvent), 5_000, "peer_pull target not ready; never falling back to ACP.");
+          }
+          return "deferred";
+        }
+
+        case "acp_attempt":
+          break;
+
+        default: {
+          const _exhaustive: never = effectiveTargetKind;
+          throw new Error(`Unsupported continuation target kind: ${String(_exhaustive)}`);
+        }
+      }
+
+      // ACP path (acp_attempt, or legacy_unknown WITH a correlated ACP run).
+      // A live agent is already parked on await_review_feedback for this session.
+      // P0-3 #2: Without a durable inbox materialization, do NOT mark the outbox
+      // completed merely because a waiter exists — defer/release the outbox claim
+      // so if the waiter disconnects before consuming, the next tick immediately
+      // redrives without stranding a pending continuation!
+      const handoff = latestHandoff(config, cont.sessionId);
+      const handoffPayload = handoff?.payload as Record<string, unknown> | undefined;
+      if (liveWaiters.has(cont.sessionId)) {
+        if (handoff && handoffPayload?.toAgent && handoffState(config, cont.sessionId, handoffPayload.transferId) !== "committed") {
+          recordHandoffState(config, cont.sessionId, handoff, "quiescing_source", "Waiting for the source worker's handoff signal and waiter shutdown.");
+          if (outboxEvent) {
+            config.dispatchOutbox?.release(claimOf(outboxEvent), 2_000, "Waiting for source handoff quiescence.");
+          }
+          return "deferred";
+        }
+        if (outboxEvent) {
+          config.dispatchOutbox?.release(claimOf(outboxEvent), 5_000, "Live waiter active; deferring outbox acknowledgement until durable consumption.");
+        }
+        return "deferred";
       }
 
       // Atomic claim (CAS): only one dispatcher owns a given continuation.
       const claimed = config.continuationManager.claim(dispatcherId, { id: cont.id });
       if (!claimed) {
-        outboxEvent ? config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
-        return "completed";
+        if (outboxEvent) {
+          config.dispatchOutbox?.release(claimOf(outboxEvent), 5_000, "Continuation already claimed; deferring outbox.");
+        }
+        return "deferred";
       }
       const claimedSession = config.workSessions.get(claimed.sessionId);
       if (!claimedSession || DISPATCH_BLOCKED_SESSION_STATUSES.has(claimedSession.status)) {
         const reason = claimedSession ? `session is ${claimedSession.status}` : "session not found";
         supersedeContinuation(config, claimed.id, claimed.sessionId, reason);
-        outboxEvent ? config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
         return "completed";
       }
 
       if (claimed.verdict !== "changes_requested") {
         // Defensive: pending continuations should only be changes_requested.
         config.continuationManager.completeClaimedNonActionable({ id: claimed.id, claimOwner: dispatcherId });
-        outboxEvent ? config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
         return "completed";
       }
 
-      // Strategy selection on the explicit durable dispatch target: scheduled
-      // peer-pull continuations go to the peer strategy, everything else to ACP.
-      const peerAttempt = await tryDispatchPeerContinuation(ctx, claimed, outboxEvent);
-      if (peerAttempt.handled) return peerAttempt.outcome;
       return dispatchAcpContinuation(ctx, claimed, cont, handoff, outboxEvent);
   };
 
@@ -201,7 +388,43 @@ export async function runContinuationTick(
           continue;
         }
         const cont = config.continuationManager.get(event.aggregateId);
-        if (!cont || cont.status !== "pending") {
+        if (!cont) {
+          config.dispatchOutbox.markCompleted(claim);
+          continue;
+        }
+        // Corrective Review 95884e88 Item 2: Suspend outbox rows for any
+        // migration-conflict continuation (whether pending OR previously claimed!)
+        // BEFORE checking status so claimed duplicates never slip through.
+        if (
+          cont.migrationConflictGroup
+          || (config.db && isMigrationConflictBlocked(config.db, { sessionId: cont.sessionId, continuationId: cont.id }))
+        ) {
+          const alreadyAlerted = config.eventStore.getEventsForSession(cont.sessionId)
+            .some((e) => e.type === "continuation.migration_conflict_blocked" && (e.payload as { continuationId?: unknown }).continuationId === cont.id);
+          if (!alreadyAlerted) {
+            config.eventStore.appendEvent({
+              type: "continuation.migration_conflict_blocked",
+              sessionId: cont.sessionId,
+              payload: {
+                continuationId: cont.id,
+                reviewId: cont.reviewId,
+                conflictGroup: cont.migrationConflictGroup ?? null,
+                reason: "Unresolved duplicate-continuation migration conflict; dispatch suspended pending owner_reconcile_migration_conflict.",
+              },
+            });
+          }
+          config.dispatchOutbox.markSuspended(claim, "migration_conflict_blocked: awaiting owner_reconcile_migration_conflict");
+          continue;
+        }
+        // Corrective Review E: Never mark the outbox row completed merely
+        // because the continuation is transiently `claimed` — if that claim
+        // expires and is reaped back to `pending`, a completed outbox row would
+        // strand the continuation! Release with a short backoff instead.
+        if (cont.status === "claimed") {
+          config.dispatchOutbox.release(claim, 5_000, "Continuation transiently claimed; keeping outbox runnable until terminal or reaped.");
+          continue;
+        }
+        if (cont.status !== "pending") {
           config.dispatchOutbox.markCompleted(claim);
           continue;
         }

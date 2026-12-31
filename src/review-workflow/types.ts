@@ -99,6 +99,27 @@ export type SubmissionTransactionStage =
   | "after_feedback_consumed"
   | "after_outbox_resolved";
 
+export interface SubmissionOriginBinding {
+  originId: string;
+  originGeneration: number;
+  /** Active editing-lease claim generation required when submitting a reviewed MCP client revision. */
+  claimGeneration?: number;
+}
+
+export interface PreparedOriginTransfer {
+  transferId: string;
+  sessionId: string;
+  fromOriginId: string;
+  fromOriginGeneration: number;
+  toOriginId: string;
+  toOriginGeneration: number;
+  invitationId?: string;
+  expectedSubmissionId?: string;
+  reason?: string;
+  contextTransferPacket: Record<string, unknown>;
+  contextTransferSha256: string;
+}
+
 export interface SubmitForReviewInput {
   /** Internal, validated direct-audit report; committed with its submission. */
   directAuditReport?: {
@@ -130,6 +151,10 @@ export interface SubmitForReviewInput {
     agentId?: string;
   };
   continuationBinding?: SubmissionContinuationBinding;
+  /** Verified MCP submitting origin binding rechecked inside the commit transaction (P0-2/P0-4). */
+  originBinding?: SubmissionOriginBinding;
+  /** Optional typed full implementation report bound to submission/snapshot/epoch/origin (P0-1 #5). */
+  implementationReport?: Record<string, unknown>;
   /** Internal fault-injection hook for atomic rollback regression tests. */
   onTransactionStage?: (stage: SubmissionTransactionStage) => void;
 }
@@ -140,6 +165,7 @@ export interface SubmitForReviewResult {
   diffSha256?: string;
   reviewEpoch: number;
   status: string;
+  deliveryState?: "awaiting_review" | "queued" | "delivered" | "claimed" | "blocked";
   runId?: string;
   coverageStatus: CheckpointCoverage["status"];
   coverage: CheckpointCoverage;
@@ -148,6 +174,10 @@ export interface SubmitForReviewResult {
   roundNumber?: number;
   routeLimitReached?: boolean;
   consumedContinuationId?: string;
+  authorOriginId?: string;
+  authorLabel?: string;
+  identityAssurance?: string;
+  reportSha256?: string;
 }
 
 export type ReviewInvocationOrigin = "authenticated_reviewer" | "internal_supervisor";
@@ -170,6 +200,8 @@ export interface ProvideFeedbackInput {
   completionReportSha256?: string;
   acceptIncompleteCoverage?: boolean;
   preparedHandoff?: PreparedWorkSessionHandoff;
+  /** Explicit reviewer-authorized transfer to a verified alternate MCP origin (P0-5). */
+  preparedOriginTransfer?: PreparedOriginTransfer;
   /** Server-validated external reviewer invocation context settled atomically inside the feedback transaction (K-WAKE-R2-007). */
   invocationSettlement?: InvocationSettlementContext;
   onBeforeCommit?: (committed: {
@@ -195,6 +227,10 @@ export interface ProvideFeedbackResult {
   handoffId?: string;
   handoffRevision?: number;
   handoffStatus?: string;
+  /** Durable per-origin return inbox delivery ID materialized atomically inside the feedback transaction. */
+  originDeliveryId?: string;
+  destinationOriginId?: string;
+  destinationOriginGeneration?: number;
   settlementReceipt?: InvocationSettlementReceipt;
   workerHandoff?: {
     fromAgent?: string;

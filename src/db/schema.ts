@@ -376,6 +376,16 @@ export const workSessions = sqliteTable("work_sessions", {
   taskSha256: text("task_sha256"),
   baselineSnapshotKind: text("baseline_snapshot_kind"),
   baselineSnapshotRef: text("baseline_snapshot_ref"),
+  requiredReviewTarget: text("required_review_target"),
+  requiredRouteId: text("required_route_id"),
+  requiredRouteTransport: text("required_route_transport"),
+  requiredRouteProvider: text("required_route_provider"),
+  requiredRouteOwnerPrincipalId: text("required_route_owner_principal_id"),
+  requiredRoutePresetId: text("required_route_preset_id"),
+  requiredRoutePresetRevision: integer("required_route_preset_revision"),
+  authorOriginId: text("author_origin_id"),
+  activeOriginId: text("active_origin_id"),
+  activeOriginGeneration: integer("active_origin_generation"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
   /** Immutable moment the session reached a terminal status. Drives snapshot
@@ -642,6 +652,14 @@ export const continuations = sqliteTable("continuations", {
   reconciliationDispatchKey: text("reconciliation_dispatch_key"),
   reconciliationRemoteRunId: text("reconciliation_remote_run_id"),
   reconciliationEvidenceJson: text("reconciliation_evidence_json"),
+  targetKind: text("target_kind"),
+  targetOriginId: text("target_origin_id"),
+  targetOriginGeneration: integer("target_origin_generation"),
+  sourceSubmissionId: text("source_submission_id"),
+  transferId: text("transfer_id"),
+  claimGeneration: integer("claim_generation").notNull().default(0),
+  claimExpiresAt: text("claim_expires_at"),
+  migrationConflictGroup: text("migration_conflict_group"),
 }, (table) => [
   index("continuations_session_status_idx").on(table.sessionId, table.status),
   index("continuations_status_idx").on(table.status, table.createdAt),
@@ -2119,3 +2137,247 @@ export type ReviewerInvocationSettlementRow = typeof reviewerInvocationSettlemen
 export type ReviewerDispatchAttemptRow = typeof reviewerDispatchAttempts.$inferSelect;
 export type ReviewerEventDeliveryRow = typeof reviewerEventDeliveries.$inferSelect;
 export type ReviewerTransportConfigRow = typeof reviewerTransportConfigs.$inferSelect;
+
+/** Owner-authorized workspace default review presets for enforced client work (P0-1). */
+export const workspaceReviewPresets = sqliteTable("workspace_review_presets", {
+  id: text("id").primaryKey(),
+  workspaceProjectId: text("workspace_project_id").notNull(),
+  workspaceSessionId: text("workspace_session_id"),
+  presetName: text("preset_name").notNull().default("default"),
+  reviewTarget: text("review_target").notNull(),
+  deliveryTransport: text("delivery_transport").notNull(),
+  webuiProvider: text("webui_provider"),
+  webuiProjectBindingId: text("webui_project_binding_id"),
+  webuiProjectBindingRevision: integer("webui_project_binding_revision"),
+  browserProfileId: text("browser_profile_id"),
+  conversationMode: text("conversation_mode"),
+  settlementMode: text("settlement_mode"),
+  maxReviewRounds: integer("max_review_rounds").notNull().default(3),
+  ownerPrincipalId: text("owner_principal_id").notNull(),
+  ownerContextId: text("owner_context_id"),
+  status: text("status").notNull().default("active"),
+  revision: integer("revision").notNull().default(1),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  uniqueIndex("workspace_review_presets_project_name_unique").on(table.workspaceProjectId, table.presetName),
+  index("workspace_review_presets_status_idx").on(table.workspaceProjectId, table.status),
+]);
+
+/** Server-owned durable identity for an external MCP submitting agent (P0-2). */
+export const mcpClientOrigins = sqliteTable("mcp_client_origins", {
+  id: text("id").primaryKey(),
+  workspaceSessionId: text("workspace_session_id").notNull(),
+  workSessionId: text("work_session_id").notNull(),
+  authenticatedPrincipalId: text("authenticated_principal_id").notNull(),
+  ownerContextId: text("owner_context_id"),
+  connectorInstanceId: text("connector_instance_id"),
+  resumeSecretHash: text("resume_secret_hash"),
+  resumeSecretSalt: text("resume_secret_salt"),
+  bindingGeneration: integer("binding_generation").notNull().default(1),
+  transportCapabilitiesJson: text("transport_capabilities_json").notNull().default("{}"),
+  declaredHarness: text("declared_harness"),
+  declaredProvider: text("declared_provider"),
+  declaredModel: text("declared_model"),
+  declaredAgentId: text("declared_agent_id"),
+  identityAssurance: text("identity_assurance").notNull().default("unverified"),
+  status: text("status").notNull().default("active"),
+  rebindRequiredReason: text("rebind_required_reason"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  revokedAt: text("revoked_at"),
+}, (table) => [
+  index("mcp_client_origins_session_status_idx").on(table.workSessionId, table.status),
+  index("mcp_client_origins_workspace_principal_idx").on(table.workspaceSessionId, table.authenticatedPrincipalId),
+]);
+
+/** Immutable binding between a review submission and its exact submitting MCP origin (P0-2). */
+export const submissionOriginLinks = sqliteTable("submission_origin_links", {
+  submissionId: text("submission_id").primaryKey(),
+  workSessionId: text("work_session_id").notNull(),
+  originId: text("origin_id").notNull(),
+  bindingGeneration: integer("binding_generation").notNull(),
+  reviewEpoch: integer("review_epoch").notNull(),
+  snapshotKind: text("snapshot_kind"),
+  snapshotRef: text("snapshot_ref"),
+  diffSha256: text("diff_sha256"),
+  reportSha256: text("report_sha256"),
+  authorLabel: text("author_label").notNull(),
+  identityAssurance: text("identity_assurance").notNull(),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  index("submission_origin_links_session_epoch_idx").on(table.workSessionId, table.reviewEpoch),
+]);
+
+/** Durable per-origin return inbox for continuations and replayable terminal notices (P0-3/P0-5). */
+export const originReturnInbox = sqliteTable("origin_return_inbox", {
+  id: text("id").primaryKey(),
+  kind: text("kind").notNull(),
+  workSessionId: text("work_session_id").notNull(),
+  workspaceSessionId: text("workspace_session_id").notNull(),
+  continuationId: text("continuation_id"),
+  feedbackId: text("feedback_id"),
+  sourceSubmissionId: text("source_submission_id"),
+  reviewEpoch: integer("review_epoch").notNull().default(0),
+  verdict: text("verdict").notNull(),
+  destinationOriginId: text("destination_origin_id").notNull(),
+  destinationGeneration: integer("destination_generation").notNull(),
+  transferId: text("transfer_id"),
+  status: text("status").notNull().default("available"),
+  claimGeneration: integer("claim_generation").notNull().default(0),
+  claimedByOriginId: text("claimed_by_origin_id"),
+  claimedAt: text("claimed_at"),
+  claimExpiresAt: text("claim_expires_at"),
+  acknowledgedAt: text("acknowledged_at"),
+  resolvedAt: text("resolved_at"),
+  resultingSubmissionId: text("resulting_submission_id"),
+  allowedNextActionsJson: text("allowed_next_actions_json").notNull().default("[]"),
+  requiredActionsJson: text("required_actions_json").notNull().default("[]"),
+  promptRef: text("prompt_ref"),
+  snapshotKind: text("snapshot_kind"),
+  snapshotRef: text("snapshot_ref"),
+  reviewedDiffHash: text("reviewed_diff_hash"),
+  summaryText: text("summary_text"),
+  wakeAttempts: integer("wake_attempts").notNull().default(0),
+  wakeFailures: integer("wake_failures").notNull().default(0),
+  lastWakeError: text("last_wake_error"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  index("origin_return_inbox_dest_status_idx").on(table.destinationOriginId, table.destinationGeneration, table.status),
+  index("origin_return_inbox_session_status_idx").on(table.workSessionId, table.status),
+  index("origin_return_inbox_cont_idx").on(table.continuationId),
+]);
+
+export type WorkspaceReviewPresetRow = typeof workspaceReviewPresets.$inferSelect;
+export type McpClientOriginRow = typeof mcpClientOrigins.$inferSelect;
+export type SubmissionOriginLinkRow = typeof submissionOriginLinks.$inferSelect;
+export type OriginReturnInboxRow = typeof originReturnInbox.$inferSelect;
+
+/** Non-destructive preservation of ambiguous pre-v165 duplicate review_id continuations (A). */
+export const continuationMigrationConflicts = sqliteTable("continuation_migration_conflicts", {
+  id: text("id").primaryKey(),
+  reviewId: text("review_id").notNull(),
+  continuationId: text("continuation_id").notNull(),
+  sessionId: text("session_id").notNull(),
+  originalStatus: text("original_status").notNull(),
+  resultingSubmissionId: text("resulting_submission_id"),
+  hasOutboxRef: integer("has_outbox_ref").notNull().default(0),
+  hasDispatchAttemptRef: integer("has_dispatch_attempt_ref").notNull().default(0),
+  conflictReason: text("conflict_reason").notNull(),
+  disposition: text("disposition").notNull().default("pending_owner_reconciliation"),
+  preservedRowJson: text("preserved_row_json").notNull(),
+  createdAt: text("created_at").notNull(),
+  resolvedAt: text("resolved_at"),
+  resolvedBy: text("resolved_by"),
+  dispositionReason: text("disposition_reason"),
+  evidenceRefsJson: text("evidence_refs_json"),
+}, (table) => [
+  index("continuation_migration_conflicts_review_idx").on(table.reviewId, table.disposition),
+  index("continuation_migration_conflicts_session_idx").on(table.sessionId, table.disposition),
+]);
+
+/** Owner-issued transfer invitations requiring authenticated destination acceptance (D). */
+export const originTransferInvitations = sqliteTable("origin_transfer_invitations", {
+  id: text("id").primaryKey(),
+  workSessionId: text("work_session_id").notNull(),
+  workspaceSessionId: text("workspace_session_id").notNull(),
+  sourceOriginId: text("source_origin_id").notNull(),
+  sourceOriginGeneration: integer("source_origin_generation").notNull(),
+  targetPrincipalId: text("target_principal_id").notNull(),
+  acceptanceSecretHash: text("acceptance_secret_hash").notNull(),
+  acceptanceSecretSalt: text("acceptance_secret_salt").notNull(),
+  acceptedOriginId: text("accepted_origin_id"),
+  acceptedOriginGeneration: integer("accepted_origin_generation"),
+  committedTransferId: text("committed_transfer_id"),
+  committedAt: text("committed_at"),
+  reason: text("reason").notNull(),
+  status: text("status").notNull().default("pending"),
+  expiresAt: text("expires_at").notNull(),
+  createdByPrincipalId: text("created_by_principal_id").notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  index("origin_transfer_invitations_session_status_idx").on(table.workSessionId, table.status),
+]);
+
+/** One-time authenticated host credential exchange handles for rebind/recovery (D/F). */
+export const originCredentialExchanges = sqliteTable("origin_credential_exchanges", {
+  id: text("id").primaryKey(),
+  originId: text("origin_id").notNull(),
+  workSessionId: text("work_session_id").notNull(),
+  bindingGeneration: integer("binding_generation").notNull(),
+  principalId: text("principal_id").notNull(),
+  exchangeSecretHash: text("exchange_secret_hash").notNull(),
+  exchangeSecretSalt: text("exchange_secret_salt").notNull(),
+  status: text("status").notNull().default("pending"),
+  expiresAt: text("expires_at").notNull(),
+  createdAt: text("created_at").notNull(),
+  redeemedAt: text("redeemed_at"),
+}, (table) => [
+  index("origin_credential_exchanges_origin_status_idx").on(table.originId, table.status),
+]);
+
+/** Durable two-phase admission reservations for reviewed-client session startup & crash recovery (Item 3). */
+export const workSessionAdmissionReservations = sqliteTable("work_session_admission_reservations", {
+  id: text("id").primaryKey(),
+  workspaceSessionId: text("workspace_session_id").notNull(),
+  workSessionId: text("work_session_id").notNull(),
+  originId: text("origin_id"),
+  ownerPrincipalId: text("owner_principal_id").notNull(),
+  ownerContextId: text("owner_context_id"),
+  clientMutationId: text("client_mutation_id"),
+  requestDigest: text("request_digest").notNull(),
+  stage: text("stage").notNull().default("reserved"),
+  plannedRouteJson: text("planned_route_json").notNull(),
+  routeId: text("route_id"),
+  reviewThreadId: text("review_thread_id"),
+  expiresAt: text("expires_at").notNull(),
+  ownerInstanceId: text("owner_instance_id"),
+  leaseToken: text("lease_token"),
+  leaseExpiresAt: text("lease_expires_at"),
+  lastHeartbeatAt: text("last_heartbeat_at"),
+  revision: integer("revision").notNull().default(0),
+  eventDeliveryPending: integer("event_delivery_pending").notNull().default(0),
+  eventDeliveryError: text("event_delivery_error"),
+  pendingEventEnvelopeJson: text("pending_event_envelope_json"),
+  recoveryAttempts: integer("recovery_attempts").notNull().default(0),
+  nextRetryAt: text("next_retry_at"),
+  errorMessage: text("error_message"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  index("ws_admission_reservations_stage_idx").on(table.stage, table.expiresAt),
+  index("ws_admission_reservations_session_idx").on(table.workSessionId),
+  index("ws_admission_reservations_owner_mut_idx").on(table.ownerPrincipalId, table.clientMutationId),
+]);
+
+/** Durable MCP origin transfer intents ensuring stable transferId & writer fencing across quiescence/restarts (Item 4). */
+export const originTransferIntents = sqliteTable("origin_transfer_intents", {
+  id: text("id").primaryKey(),
+  workSessionId: text("work_session_id").notNull(),
+  sourceSubmissionId: text("source_submission_id").notNull(),
+  invitationId: text("invitation_id").notNull(),
+  clientMutationId: text("client_mutation_id"),
+  fromOriginId: text("from_origin_id").notNull(),
+  fromOriginGeneration: integer("from_origin_generation").notNull(),
+  toOriginId: text("to_origin_id").notNull(),
+  toOriginGeneration: integer("to_origin_generation").notNull(),
+  state: text("state").notNull().default("quiescing_source"),
+  reason: text("reason"),
+  outstandingProcessesJson: text("outstanding_processes_json").notNull().default("[]"),
+  contextTransferPacketJson: text("context_transfer_packet_json").notNull(),
+  contextTransferSha256: text("context_transfer_sha256").notNull(),
+  createdByPrincipalId: text("created_by_principal_id").notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  index("origin_transfer_intents_session_state_idx").on(table.workSessionId, table.state),
+  index("origin_transfer_intents_from_origin_idx").on(table.fromOriginId, table.state),
+]);
+
+export type ContinuationMigrationConflictRow = typeof continuationMigrationConflicts.$inferSelect;
+export type OriginTransferInvitationRow = typeof originTransferInvitations.$inferSelect;
+export type OriginCredentialExchangeRow = typeof originCredentialExchanges.$inferSelect;
+export type WorkSessionAdmissionReservationRow = typeof workSessionAdmissionReservations.$inferSelect;
+export type OriginTransferIntentRow = typeof originTransferIntents.$inferSelect;

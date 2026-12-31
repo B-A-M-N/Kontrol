@@ -30,7 +30,7 @@ function markReviewerActionsStale(view: WorkSessionViewState): void {
   host.requestReviewerActionsRefresh?.(view);
 }
 
-const HANDOFF_STATES = new Set(["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked"]);
+const HANDOFF_STATES = new Set(["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked", "aborted"]);
 
 export interface ReducerHost {
   getApp(): App | null;

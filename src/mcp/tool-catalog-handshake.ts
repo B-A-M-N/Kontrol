@@ -48,7 +48,8 @@ export type WorkflowProfileId =
   | "pty_review_relay"
   | "participant_execution"
   | "participant_review"
-  | "peer_workspace";
+  | "peer_workspace"
+  | "origin_transfer_recovery";
 
 export type CapabilityRequirement =
   | { readonly kind: "tool"; readonly name: string }
@@ -602,7 +603,6 @@ export const WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS: Readonly<Record<WorkflowP
     reqTool("await_review_feedback"),
     reqTool("check_review_status"),
     reqTool("get_continuation_prompt"),
-    reqTool("mark_continuation_consumed"),
     reqTool("post_agent_message"),
     reqTool("await_agent_reply"),
     reqTool("ack_agent_reply"),
@@ -670,6 +670,14 @@ export const WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS: Readonly<Record<WorkflowP
     reqTool("git_log"),
     reqTool("git_diff"),
     reqTool("git_show"),
+  ]),
+  origin_transfer_recovery: Object.freeze([
+    reqTool("open_workspace"),
+    reqTool("resume_review_work"),
+    reqTool("claim_review_work"),
+    reqTool("acknowledge_review_work"),
+    reqTool("accept_origin_transfer_invitation"),
+    reqTool("redeem_origin_credential"),
   ]),
 });
 

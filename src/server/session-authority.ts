@@ -847,8 +847,15 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     authenticatedPrincipalId: participantAuthError === "conflicting_auth_headers" ? undefined : effectivePrincipalId,
     ...(workerClaims && participantAuthError !== "conflicting_auth_headers" ? { effectiveMcpProfile: "worker" as const } : {}),
     ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider, effectiveMcpProfile: "browser_reviewer" as const } : webuiProvider ? { webuiProvider } : {}),
+    ...(!workerClaims && !verifiedWebUiReviewer && !verifiedExternalEnrollment && !authenticatedParticipant
+      && req.header("x-kontrol-mcp-profile")?.trim() === "origin_recovery"
+      && Boolean(effectivePrincipalId)
+      ? { effectiveMcpProfile: "origin_recovery" as const }
+      : {}),
     ...externalEnrollmentFields,
     ...(effectiveConnectorIdentity ? { connectorIdentity: effectiveConnectorIdentity } : {}),
+    ...(req.header("x-kontrol-origin-id")?.trim() ? { presentedOriginId: req.header("x-kontrol-origin-id")!.trim() } : {}),
+    ...(req.header("x-kontrol-origin-resume-token")?.trim() ? { presentedOriginResumeToken: req.header("x-kontrol-origin-resume-token")!.trim() } : {}),
     ...(trustedOwnerContextId ? { trustedOwnerContextId } : {}),
     ...(reviewerContextId ? { reviewerContextId } : {}),
     ...(reviewerContextScope ? { reviewerContextScope } : {}),

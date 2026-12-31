@@ -122,6 +122,17 @@ export interface WorkSession {
   auditCoverage?: AuditAreaRecord[];
   lastConsumedFeedbackId?: string;
   lastConsumedReviewEpoch: number;
+  /** P0-1/P0-2: Explicit enforced review admission & durable MCP origin authority. */
+  requiredReviewTarget?: "webui" | "native_reviewer";
+  requiredRouteId?: string;
+  requiredRouteTransport?: string;
+  requiredRouteProvider?: string;
+  requiredRouteOwnerPrincipalId?: string;
+  requiredRoutePresetId?: string;
+  requiredRoutePresetRevision?: number;
+  authorOriginId?: string;
+  activeOriginId?: string;
+  activeOriginGeneration?: number;
   createdAt: string;
   updatedAt: string;
   latestSubmission?: WorkSessionSubmission;

@@ -187,6 +187,8 @@ const migrations: Migration[] = [
   { version: 162, name: "o24-continuation-consumption-and-reconciliation", up: migrateO24ContinuationConsumptionAndReconciliation },
   { version: 163, name: "approval-requester-credential-fence", up: migrateApprovalRequesterCredentialFence },
   { version: 164, name: "work-session-execution-bindings", up: migrateWorkSessionExecutionBindings },
+  { version: 165, name: "enforced-mcp-review-origins-and-return-inbox", up: migrateEnforcedMcpReviewOriginsAndReturnInbox },
+  { version: 166, name: "enforced-mcp-review-recovery-intents-and-reconciliation", up: migrateEnforcedMcpReviewRecoveryIntentsAndReconciliation },
 ];
 
 // K-REV-028A: the credential-rotation fence of the REQUESTER captured when
@@ -3023,7 +3025,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_event_deliveries" | "reviewer_event_delivery_attempts" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations" | "approval_surface_events",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_event_deliveries" | "reviewer_event_delivery_attempts" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations" | "approval_surface_events" | "origin_transfer_invitations" | "continuation_migration_conflicts" | "work_session_admission_reservations",
   column: string,
   definition: string,
 ): void {
@@ -3918,4 +3920,499 @@ function migrateO24ContinuationConsumptionAndReconciliation(sqlite: Database.Dat
   addColumnIfMissing(sqlite, "continuations", "reconciliation_dispatch_key", "text");
   addColumnIfMissing(sqlite, "continuations", "reconciliation_remote_run_id", "text");
   addColumnIfMissing(sqlite, "continuations", "reconciliation_evidence_json", "text");
+}
+
+// P0-1..P0-5 & Corrective Review A/C/D: Enforced reviewed-client admission
+// presets, server-owned MCP submitting origins, immutable submission-to-origin
+// links, durable typed continuation targets, claim-generation fencing,
+// per-origin return inbox, non-destructive duplicate-review_id preservation,
+// transfer invitations, and host credential exchanges.
+function migrateEnforcedMcpReviewOriginsAndReturnInbox(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "work_sessions", "required_review_target", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_transport", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_provider", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_owner_principal_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_preset_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_preset_revision", "integer");
+  addColumnIfMissing(sqlite, "work_sessions", "author_origin_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "active_origin_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "active_origin_generation", "integer");
+
+  addColumnIfMissing(sqlite, "continuations", "target_kind", "text");
+  addColumnIfMissing(sqlite, "continuations", "target_origin_id", "text");
+  addColumnIfMissing(sqlite, "continuations", "target_origin_generation", "integer");
+  addColumnIfMissing(sqlite, "continuations", "source_submission_id", "text");
+  addColumnIfMissing(sqlite, "continuations", "transfer_id", "text");
+  addColumnIfMissing(sqlite, "continuations", "claim_generation", "integer not null default 0");
+  addColumnIfMissing(sqlite, "continuations", "claim_expires_at", "text");
+  addColumnIfMissing(sqlite, "continuations", "migration_conflict_group", "text");
+
+  // Backfill target_kind on pre-v165 continuations strictly from durable
+  // authoritative tables — NEVER infer an MCP origin from display labels.
+  sqlite.exec(`
+    update continuations
+       set target_kind = case
+         when exists (
+           select 1 from scheduled_jobs sj
+            where sj.work_session_id = continuations.session_id
+              and sj.dispatch_target = 'peer_pull'
+         ) then 'peer_pull'
+         when exists (
+           select 1 from acp_runs ar
+            where ar.work_session_id = continuations.session_id
+         ) then 'acp_attempt'
+         when exists (
+           select 1 from work_sessions ws
+            where ws.id = continuations.session_id
+              and ws.assigned_participant_id is not null
+         ) then 'participant'
+         else 'legacy_unknown'
+       end
+     where target_kind is null;
+  `);
+
+  sqlite.exec(`
+    create table if not exists continuation_migration_conflicts (
+      id text primary key,
+      review_id text not null,
+      continuation_id text not null,
+      session_id text not null,
+      original_status text not null,
+      resulting_submission_id text,
+      has_outbox_ref integer not null default 0,
+      has_dispatch_attempt_ref integer not null default 0,
+      conflict_reason text not null,
+      disposition text not null default 'pending_owner_reconciliation',
+      preserved_row_json text not null,
+      created_at text not null,
+      resolved_at text,
+      resolved_by text,
+      disposition_reason text,
+      evidence_refs_json text
+    );
+    create index if not exists continuation_migration_conflicts_review_idx
+      on continuation_migration_conflicts(review_id, disposition);
+    create index if not exists continuation_migration_conflicts_session_idx
+      on continuation_migration_conflicts(session_id, disposition);
+
+    create table if not exists origin_transfer_invitations (
+      id text primary key,
+      work_session_id text not null,
+      workspace_session_id text not null,
+      source_origin_id text not null,
+      source_origin_generation integer not null,
+      target_principal_id text not null,
+      acceptance_secret_hash text not null,
+      acceptance_secret_salt text not null,
+      accepted_origin_id text,
+      accepted_origin_generation integer,
+      reason text not null,
+      status text not null default 'pending',
+      expires_at text not null,
+      created_by_principal_id text not null,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists origin_transfer_invitations_session_status_idx
+      on origin_transfer_invitations(work_session_id, status);
+
+    create table if not exists origin_credential_exchanges (
+      id text primary key,
+      origin_id text not null,
+      work_session_id text not null,
+      binding_generation integer not null,
+      principal_id text not null,
+      exchange_secret_hash text not null,
+      exchange_secret_salt text not null,
+      status text not null default 'pending',
+      expires_at text not null,
+      created_at text not null,
+      redeemed_at text
+    );
+    create index if not exists origin_credential_exchanges_origin_status_idx
+      on origin_credential_exchanges(origin_id, status);
+
+    create table if not exists workspace_review_presets (
+      id text primary key,
+      workspace_project_id text not null,
+      workspace_session_id text,
+      preset_name text not null default 'default',
+      review_target text not null,
+      delivery_transport text not null,
+      webui_provider text,
+      webui_project_binding_id text,
+      webui_project_binding_revision integer,
+      browser_profile_id text,
+      conversation_mode text,
+      settlement_mode text,
+      max_review_rounds integer not null default 3,
+      owner_principal_id text not null,
+      owner_context_id text,
+      status text not null default 'active',
+      revision integer not null default 1,
+      created_at text not null,
+      updated_at text not null
+    );
+    create unique index if not exists workspace_review_presets_project_name_unique
+      on workspace_review_presets(workspace_project_id, preset_name);
+    create index if not exists workspace_review_presets_status_idx
+      on workspace_review_presets(workspace_project_id, status);
+
+    create table if not exists mcp_client_origins (
+      id text primary key,
+      workspace_session_id text not null,
+      work_session_id text not null,
+      authenticated_principal_id text not null,
+      owner_context_id text,
+      connector_instance_id text,
+      resume_secret_hash text,
+      resume_secret_salt text,
+      binding_generation integer not null default 1,
+      transport_capabilities_json text not null default '{}',
+      declared_harness text,
+      declared_provider text,
+      declared_model text,
+      declared_agent_id text,
+      identity_assurance text not null default 'unverified',
+      status text not null default 'active',
+      rebind_required_reason text,
+      created_at text not null,
+      updated_at text not null,
+      revoked_at text
+    );
+    create index if not exists mcp_client_origins_session_status_idx
+      on mcp_client_origins(work_session_id, status);
+    create index if not exists mcp_client_origins_workspace_principal_idx
+      on mcp_client_origins(workspace_session_id, authenticated_principal_id);
+
+    create table if not exists submission_origin_links (
+      submission_id text primary key,
+      work_session_id text not null,
+      origin_id text not null,
+      binding_generation integer not null,
+      review_epoch integer not null,
+      snapshot_kind text,
+      snapshot_ref text,
+      diff_sha256 text,
+      report_sha256 text,
+      author_label text not null default 'unknown',
+      identity_assurance text not null default 'unverified',
+      created_at text not null
+    );
+    create index if not exists submission_origin_links_session_epoch_idx
+      on submission_origin_links(work_session_id, review_epoch);
+
+    create table if not exists origin_return_inbox (
+      id text primary key,
+      kind text not null,
+      work_session_id text not null,
+      workspace_session_id text not null,
+      continuation_id text,
+      feedback_id text,
+      source_submission_id text,
+      review_epoch integer not null default 0,
+      verdict text not null,
+      destination_origin_id text not null,
+      destination_generation integer not null,
+      transfer_id text,
+      status text not null default 'available',
+      claim_generation integer not null default 0,
+      claimed_by_origin_id text,
+      claimed_at text,
+      claim_expires_at text,
+      acknowledged_at text,
+      resolved_at text,
+      resulting_submission_id text,
+      allowed_next_actions_json text not null default '[]',
+      required_actions_json text not null default '[]',
+      prompt_ref text,
+      snapshot_kind text,
+      snapshot_ref text,
+      reviewed_diff_hash text,
+      summary_text text,
+      wake_attempts integer not null default 0,
+      wake_failures integer not null default 0,
+      last_wake_error text,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists origin_return_inbox_dest_status_idx
+      on origin_return_inbox(destination_origin_id, destination_generation, status);
+    create index if not exists origin_return_inbox_session_status_idx
+      on origin_return_inbox(work_session_id, status);
+    create index if not exists origin_return_inbox_cont_idx
+      on origin_return_inbox(continuation_id);
+    create unique index if not exists origin_return_inbox_cont_dest_unique
+      on origin_return_inbox(continuation_id, destination_origin_id, destination_generation)
+      where continuation_id is not null;
+    create unique index if not exists origin_return_inbox_terminal_dest_unique
+      on origin_return_inbox(work_session_id, coalesce(feedback_id, verdict), destination_origin_id, destination_generation, kind)
+      where kind = 'terminal_notice';
+  `);
+
+  // Corrective Review A: NEVER delete duplicate review_id continuations during
+  // migration! Preserve EVERY row with its original ID, relationships, outbox
+  // and dispatch-attempt references inside `continuation_migration_conflicts`,
+  // quarantine the group against automatic dispatch/approval/rerouting, and
+  // enforce strict 1-to-1 uniqueness on all clean rows (`migration_conflict_group is null`).
+  const duplicateGroups = sqlite.prepare(`
+    select review_id as reviewId, count(*) as cnt
+      from continuations
+     group by review_id
+    having count(*) > 1
+  `).all() as Array<{ reviewId: string; cnt: number }>;
+
+  const nowIso = new Date().toISOString();
+  const hasOutboxStmt = sqlite.prepare("select 1 from dispatch_outbox where aggregate_id = ? limit 1");
+  const hasAttemptStmt = sqlite.prepare("select 1 from acp_run_dispatch_attempts where dispatch_idempotency_key = ? limit 1");
+  const markConflictStmt = sqlite.prepare("update continuations set migration_conflict_group = ? where id = ?");
+  const insertConflictStmt = sqlite.prepare(`
+    insert or ignore into continuation_migration_conflicts (
+      id, review_id, continuation_id, session_id, original_status,
+      resulting_submission_id, has_outbox_ref, has_dispatch_attempt_ref,
+      conflict_reason, disposition, preserved_row_json, created_at
+    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_owner_reconciliation', ?, ?)
+  `);
+  const wsLookupStmt = sqlite.prepare("select workspace_session_id as wsId from work_sessions where id = ? limit 1");
+  const insertQuarantineStmt = sqlite.prepare(`
+    insert or ignore into origin_return_inbox (
+      id, kind, work_session_id, workspace_session_id, continuation_id,
+      feedback_id, review_epoch, verdict, destination_origin_id, destination_generation,
+      status, claim_generation, allowed_next_actions_json, required_actions_json,
+      prompt_ref, summary_text, created_at, updated_at
+    ) values (?, 'continuation', ?, ?, ?, ?, ?, ?, 'quarantined:migration_conflict', 0, 'quarantined', 0, '[]', '[]', ?, ?, ?, ?)
+  `);
+
+  for (const group of duplicateGroups) {
+    const conflictGroupKey = `dup:${group.reviewId}`;
+    const rows = sqlite.prepare("select * from continuations where review_id = ? order by created_at asc, id asc")
+      .all(group.reviewId) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const contId = String(row.id);
+      const sessionId = String(row.session_id);
+      const originalStatus = String(row.status ?? "pending");
+      const resultingSubId = row.resulting_submission_id ? String(row.resulting_submission_id) : null;
+      const dispatchKey = row.consumed_by_dispatch_idempotency_key
+        ? String(row.consumed_by_dispatch_idempotency_key)
+        : row.reconciliation_dispatch_key
+          ? String(row.reconciliation_dispatch_key)
+          : null;
+      let hasOutbox = 0;
+      try { hasOutbox = hasOutboxStmt.get(contId) ? 1 : 0; } catch { /* bare schema */ }
+      let hasAttempt = 0;
+      if (dispatchKey) {
+        try { hasAttempt = hasAttemptStmt.get(dispatchKey) ? 1 : 0; } catch { /* bare schema */ }
+      }
+      markConflictStmt.run(conflictGroupKey, contId);
+      const conflictId = `cmc_${createHash("sha256").update(`${group.reviewId}:${contId}`).digest("hex").slice(0, 24)}`;
+      insertConflictStmt.run(
+        conflictId,
+        group.reviewId,
+        contId,
+        sessionId,
+        originalStatus,
+        resultingSubId,
+        hasOutbox,
+        hasAttempt,
+        `Duplicate pre-v165 continuations (${group.cnt} rows) share review_id "${group.reviewId}"; preserved without deletion for explicit owner disposition.`,
+        JSON.stringify(row),
+        nowIso,
+      );
+      const wsRow = wsLookupStmt.get(sessionId) as { wsId?: string } | undefined;
+      insertQuarantineStmt.run(
+        `odlv_cmc_${createHash("sha256").update(contId).digest("hex").slice(0, 24)}`,
+        sessionId,
+        wsRow?.wsId ?? sessionId,
+        contId,
+        group.reviewId,
+        Number(row.review_epoch ?? 1),
+        String(row.verdict ?? "changes_requested"),
+        contId,
+        `Duplicate pre-v165 continuation for review_id "${group.reviewId}" quarantined for owner reconciliation.`,
+        nowIso,
+        nowIso,
+      );
+    }
+  }
+
+  sqlite.exec(`
+    create unique index if not exists continuations_review_id_unique
+      on continuations(review_id)
+      where migration_conflict_group is null;
+  `);
+}
+
+/**
+ * Schema v166 (Corrective Review 95884e88, Items 2, 3, 4):
+ * - Forward-compatible upgrade path from BOTH v164 (via v165) AND disposable
+ *   early-v165 candidate databases (e.g. 61619a89c027630c) that lacked the
+ *   corrective-review tables/columns.
+ * - Adds `work_session_admission_reservations` (durable two-phase admission
+ *   recovery) and `origin_transfer_intents` (durable quiescence & transferId
+ *   preservation across retries and restarts).
+ * - Adds `committed_transfer_id` and `committed_at` on `origin_transfer_invitations`.
+ */
+function migrateEnforcedMcpReviewRecoveryIntentsAndReconciliation(sqlite: Database.Database): void {
+  // Ensure corrective-review columns/tables exist even if an early v165 candidate
+  // initialized this disposable database before they were added.
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_transport", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_provider", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "required_route_owner_principal_id", "text");
+  addColumnIfMissing(sqlite, "continuations", "migration_conflict_group", "text");
+
+  sqlite.exec(`
+    create table if not exists continuation_migration_conflicts (
+      id text primary key,
+      review_id text not null,
+      continuation_id text not null,
+      session_id text not null,
+      original_status text not null,
+      resulting_submission_id text,
+      has_outbox_ref integer not null default 0,
+      has_dispatch_attempt_ref integer not null default 0,
+      conflict_reason text not null,
+      disposition text not null default 'pending_owner_reconciliation',
+      preserved_row_json text not null,
+      created_at text not null,
+      resolved_at text,
+      resolved_by text,
+      disposition_reason text,
+      evidence_refs_json text
+    );
+    create index if not exists continuation_migration_conflicts_review_idx
+      on continuation_migration_conflicts(review_id, disposition);
+    create index if not exists continuation_migration_conflicts_session_idx
+      on continuation_migration_conflicts(session_id, disposition);
+
+    create table if not exists origin_transfer_invitations (
+      id text primary key,
+      work_session_id text not null,
+      workspace_session_id text not null,
+      source_origin_id text not null,
+      source_origin_generation integer not null,
+      target_principal_id text not null,
+      acceptance_secret_hash text not null,
+      acceptance_secret_salt text not null,
+      accepted_origin_id text,
+      accepted_origin_generation integer,
+      committed_transfer_id text,
+      committed_at text,
+      reason text not null,
+      status text not null default 'pending',
+      expires_at text not null,
+      created_by_principal_id text not null,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists origin_transfer_invitations_session_status_idx
+      on origin_transfer_invitations(work_session_id, status);
+
+    create table if not exists origin_credential_exchanges (
+      id text primary key,
+      origin_id text not null,
+      work_session_id text not null,
+      binding_generation integer not null,
+      principal_id text not null,
+      exchange_secret_hash text not null,
+      exchange_secret_salt text not null,
+      status text not null default 'pending',
+      expires_at text not null,
+      created_at text not null,
+      redeemed_at text
+    );
+    create index if not exists origin_credential_exchanges_origin_status_idx
+      on origin_credential_exchanges(origin_id, status);
+
+    create table if not exists work_session_admission_reservations (
+      id text primary key,
+      workspace_session_id text not null,
+      work_session_id text not null,
+      origin_id text,
+      owner_principal_id text not null,
+      owner_context_id text,
+      client_mutation_id text,
+      request_digest text not null,
+      stage text not null default 'reserved',
+      planned_route_json text not null,
+      route_id text,
+      review_thread_id text,
+      expires_at text not null,
+      owner_instance_id text,
+      lease_token text,
+      lease_expires_at text,
+      last_heartbeat_at text,
+      revision integer not null default 0,
+      event_delivery_pending integer not null default 0,
+      event_delivery_error text,
+      pending_event_envelope_json text,
+      recovery_attempts integer not null default 0,
+      next_retry_at text,
+      error_message text,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists ws_admission_reservations_stage_idx
+      on work_session_admission_reservations(stage, expires_at);
+    create index if not exists ws_admission_reservations_session_idx
+      on work_session_admission_reservations(work_session_id);
+    create index if not exists ws_admission_reservations_owner_mut_idx
+      on work_session_admission_reservations(owner_principal_id, client_mutation_id);
+
+    create table if not exists origin_transfer_intents (
+      id text primary key,
+      work_session_id text not null,
+      source_submission_id text not null,
+      invitation_id text not null,
+      client_mutation_id text,
+      from_origin_id text not null,
+      from_origin_generation integer not null,
+      to_origin_id text not null,
+      to_origin_generation integer not null,
+      state text not null default 'quiescing_source',
+      reason text,
+      outstanding_processes_json text not null default '[]',
+      context_transfer_packet_json text not null,
+      context_transfer_sha256 text not null,
+      created_by_principal_id text not null,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists origin_transfer_intents_session_state_idx
+      on origin_transfer_intents(work_session_id, state);
+    create index if not exists origin_transfer_intents_from_origin_idx
+      on origin_transfer_intents(from_origin_id, state);
+    create unique index if not exists origin_transfer_intents_active_unique
+      on origin_transfer_intents(work_session_id, source_submission_id, invitation_id)
+      where state = 'quiescing_source';
+  `);
+
+  addColumnIfMissing(sqlite, "origin_transfer_invitations", "committed_transfer_id", "text");
+  addColumnIfMissing(sqlite, "origin_transfer_invitations", "committed_at", "text");
+  addColumnIfMissing(sqlite, "continuation_migration_conflicts", "disposition_reason", "text");
+  addColumnIfMissing(sqlite, "continuation_migration_conflicts", "evidence_refs_json", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "owner_instance_id", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "lease_token", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "lease_expires_at", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "last_heartbeat_at", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "revision", "integer not null default 0");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "event_delivery_pending", "integer not null default 0");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "event_delivery_error", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "pending_event_envelope_json", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "recovery_attempts", "integer not null default 0");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "next_retry_at", "text");
+
+  // Ensure partial unique index on clean rows (if an early v165 DB created a
+  // non-partial index without the WHERE clause, replace it cleanly).
+  const idxRow = sqlite.prepare(
+    "select sql from sqlite_master where type = 'index' and name = 'continuations_review_id_unique'",
+  ).get() as { sql?: string | null } | undefined;
+  if (idxRow?.sql && !/where\s+migration_conflict_group\s+is\s+null/i.test(idxRow.sql)) {
+    sqlite.exec("drop index continuations_review_id_unique;");
+  }
+  sqlite.exec(`
+    create unique index if not exists continuations_review_id_unique
+      on continuations(review_id)
+      where migration_conflict_group is null;
+  `);
 }

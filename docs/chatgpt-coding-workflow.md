@@ -155,6 +155,37 @@ observed inspection events, require an explicit `findings` array (`[]` when no
 defects were found), and require independent passing verification receipts for
 any finding marked `FIXED`.
 
+Enforced reviewed-client sessions (`start_work_session` with
+`reviewTarget="webui"` or `"native_reviewer"`, `workflowMode="kontrol_enforced"`,
+or an active owner-authorized `routePreset`) reserve and commit
+`reviewer_approval_required`, `kontrol_enforced`, a task contract, full
+implementation reporting, and a server-owned MCP origin (`originId`,
+`bindingGeneration`, and host-held resume credential) atomically (staging any
+remote WebUI route while the session is in non-runnable `drafting` state).
+Required WebUI submissions fail closed when the exact required active
+`review_loop` route is missing or changed (never downgrading to an inline card).
+Review feedback defaults to returning revisions to the exact submitting origin
+via the durable `origin_return_inbox` before waking waiters (never invoking ACP
+for non-ACP sessions). Submitting agents recover read-only across disconnects
+via `resume_review_work`, acquire or explicitly renew (`action="renew"` with
+`expectedClaimGeneration`) a single authoritative editing lease via
+`claim_review_work`, acknowledge receipt (or terminal notices) via
+`acknowledge_review_work`, and resolve corrective obligations atomically by
+passing `continuationId` and `claimGeneration` to `submit_for_review`. Explicit
+reassignment to a verified alternate MCP origin requires an owner-issued
+transfer invitation (`create_origin_transfer_invitation`), authenticated
+acceptance by the destination agent (`accept_origin_transfer_invitation`), and
+reviewer `provide_review_feedback` with `handoff: { toOriginId, invitationId,
+expectedSourceGeneration, expectedDestinationGeneration }`, which freezes the
+stale source origin and blocks further workspace writes from it. `invitationId`
+identifies the owner-issued invitation accepted by the destination; the
+one-time invitation secret remains strictly in the host metadata channel
+(`_meta.hostTransferInvitation`) and must never appear in replayable request
+data or logs. Owner recovery
+uses `rebind_client_origin` (`refresh_credential` or `replace_instance`, paired
+with one-time client redemption via `redeem_origin_credential`) and
+`redrive_origin_delivery` (repairing only the current authorized destination).
+
 In Codex mode (`KONTROL_TOOL_MODE=codex`), the structured read-only tools
 `read`, `grep`, `glob`, `ls`, and Git inspection remain available. `exec_command`
 returns a process session ID when a command is still running after its yield

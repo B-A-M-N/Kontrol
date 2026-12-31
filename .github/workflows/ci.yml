@@ -137,6 +137,8 @@ jobs:
         timeout-minutes: 35
         env:
           KONTROL_PACKAGE_DIAGNOSTICS_DIR: ${{ runner.temp }}/kontrol-package-diagnostics
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: npm run test:package
 
       - name: Upload Windows package install diagnostics

@@ -51,6 +51,7 @@ import { createStartupReconciliation, inspectWorkflowLifecycleRecovery } from ".
 import { inspectServerProviderConfigReadiness } from "./deployment/qualification-window.js";
 import { createShutdownController, McpDrainIncompleteError } from "./server/shutdown.js";
 import { createAcpRuntime } from "./server/acp-runtime.js";
+import { getAdmissionRecoveryHealth, recoverAbandonedAdmissionReservations } from "./mcp-origin/admission-reservations.js";
 import {
   RuntimeQualificationReceiptStore,
   resolveRuntimeQualificationAuthority,
@@ -698,6 +699,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       const schema = db.sqlite.prepare("select max(version) as v from kontrol_schema_migrations").get() as { v?: number } | undefined;
       return Number(schema?.v ?? 0);
     },
+    admissionRecoveryHealth: () => getAdmissionRecoveryHealth(db),
     schemaContract: () => {
       const contract = inspectDatabaseSchemaContract(db.sqlite, { deployedBuildId: buildMeta.buildId });
       return {
@@ -1220,6 +1222,15 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     managedWorktreeGc: () => workspaces.collectRetiredManagedWorktrees(
       (workspaceId) => processSessions.countRunningForWorkspace(workspaceId),
     ),
+    admissionRecovery: {
+      runPass: () => recoverAbandonedAdmissionReservations({
+        db,
+        reviewRoutes,
+        reviewThreads,
+        eventStore,
+        maxBatchSize: 50,
+      }),
+    },
   });
   const maintenanceStats = maintenance.stats;
   const collectFsSnapshotDbRoots = maintenance.collectFsSnapshotDbRoots;
@@ -1919,6 +1930,20 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   let scheduledJobRuntime: import("./scheduling/scheduled-job-runtime.js").ScheduledJobRuntime | undefined;
   let scheduledJobRuntimeRef: import("./scheduling/scheduled-job-runtime.js").ScheduledJobRuntime | undefined;
   let reconcileScheduledJob: ((jobId: string) => Promise<import("./scheduling/scheduled-job-store.js").ScheduledJob | undefined>) | undefined;
+  // Single composition-root owner for two-phase admission recovery (P3):
+  // runs unconditionally (ACP enabled or disabled) BEFORE any dispatcher starts,
+  // and surfaces unresolved cleanup errors via startup diagnostics.
+  const admissionRecovery = recoverAbandonedAdmissionReservations({
+    db,
+    reviewRoutes,
+    reviewThreads,
+    eventStore,
+  });
+  if (admissionRecovery.cleanupPending > 0 || admissionRecovery.errors.length > 0) {
+    console.error(
+      `[kontrol] admission reservation recovery incomplete (resumed=${admissionRecovery.resumed}, compensated=${admissionRecovery.compensated}, cleanupPending=${admissionRecovery.cleanupPending}): ${admissionRecovery.errors.join("; ")}`,
+    );
+  }
   if (config.acpEnabled) {
     const acp = createAcpRuntime({
       config,

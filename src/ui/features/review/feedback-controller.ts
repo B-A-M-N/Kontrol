@@ -119,12 +119,21 @@ export async function reconcileLegacyFeedbackOutcome(sessionId: string, card: To
   host.render();
 }
 
+export interface OriginReassignmentInput {
+  invitationId: string;
+  toOriginId: string;
+  expectedSourceGeneration: number;
+  expectedDestinationGeneration: number;
+  reason?: string;
+}
+
 export async function submitFeedbackForSubmission(
   view: WorkSessionViewState,
   submission: ReviewSubmissionView,
   verdict: string,
   comments?: string,
   acceptIncompleteCoverage = false,
+  originReassignment?: OriginReassignmentInput,
 ): Promise<void> {
   const host = getFeedbackHost();
   if (!host.getApp()) return;
@@ -160,6 +169,7 @@ export async function submitFeedbackForSubmission(
           reviewEpoch: submission.reviewEpoch,
           verdict,
           comments,
+          ...(verdict === "changes_requested" && originReassignment ? { handoff: originReassignment } : {}),
           ...(verdict === "approve" && submission.coverage?.status === "incomplete" ? { acceptIncompleteCoverage } : {}),
           clientMutationId: host.newClientMutationId(),
         },

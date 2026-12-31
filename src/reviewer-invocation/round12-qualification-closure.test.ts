@@ -359,7 +359,6 @@ try {
       continuations.markDelivered({ id: cont.id, expectedStatus: "claimed", claimOwner: "worker-r12", targetRunId: runId }),
       true,
     );
-    continuations.markCompleted(cont.id);
 
     writeFileSync(join(repoDir, filePath), "export const v = 2;\n", "utf8");
     const snap2 = await checkpoints.reviewChanges({ workspaceId: ws.id, root: ws.root, since: "workspace_open" });
@@ -372,6 +371,7 @@ try {
       changedFiles: snap2.files,
       message: "Round 2",
       producer: { runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
+      continuationBinding: { continuationId: cont.id, feedbackId: cont.reviewId, workSessionId: session.id, producerRunId: runId, expectedStatus: "dispatched" },
     });
     const inv2Created = invocations.listByWorkSession(session.id).find((i) => i.submissionId === sub2.submissionId)!;
     if (opts.onInvocationCreated) await opts.onInvocationCreated(inv2Created.id);
@@ -1053,7 +1053,6 @@ try {
       continuations.markDelivered({ id: contK.id, expectedStatus: "claimed", claimOwner: "worker-k20", targetRunId: runId }),
       true,
     );
-    continuations.markCompleted(contK.id);
 
     writeFileSync(join(repoDir, k20FilePath), "export const k20 = 2;\n", "utf8");
     const snap2 = await checkpoints.reviewChanges({ workspaceId: ws.id, root: ws.root, since: "workspace_open" });
@@ -1066,6 +1065,7 @@ try {
       changedFiles: snap2.files,
       message: "K20 round 2",
       producer: { runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
+      continuationBinding: { continuationId: contK.id, feedbackId: contK.reviewId, workSessionId: session.id, producerRunId: runId, expectedStatus: "dispatched" },
     });
     const inv2Epoch1 = invocations.listByWorkSession(session.id).find((i) => i.submissionId === sub2.submissionId)!;
 

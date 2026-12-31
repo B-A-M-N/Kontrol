@@ -21,9 +21,12 @@ import type { ConnectionContext } from "./connection-context.js";
 import { assertWorkerWorkspaceBinding } from "./process-tool-response.js";
 import { mcpOwnerContextId } from "./owner-context.js";
 import { peerMayProposePatches, peerOwnsWorktree, peerSensitivePathDenied, peerWorkspaceDenied } from "../peer/workspace-guard.js";
+import type { DatabaseHandle } from "../db/client.js";
+import { enforceActiveOriginMutationAuthority } from "../mcp-origin/origin-authority.js";
 
 export interface ToolEnvelopeDeps {
   readonly config: ServerConfig;
+  readonly db?: DatabaseHandle;
   readonly workspaces: WorkspaceRegistry;
   readonly reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>;
   readonly workSessions?: ReturnType<typeof createWorkSessionManager>;
@@ -52,7 +55,7 @@ export interface ToolEnvelope {
 }
 
 export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
-  const { config, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor } = deps;
+  const { config, db, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor } = deps;
 
   function activeWorkspaceWorkSessionId(workspaceId: string): string | undefined {
     if (connectionContext?.workSessionId) return connectionContext.workSessionId;
@@ -317,6 +320,24 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
           "workspace_lease_conflict",
           "Workspace mutation refused because a delegated work session currently holds the checkout lease.",
           true,
+        );
+      }
+      // Item D: Enforce active MCP submitting-origin authority and editing lease
+      // so a transferred/revoked Origin A cannot mutate workspace files or run
+      // commands after handoff, and revisions require an unexpired editing lease.
+      const originMutation = enforceActiveOriginMutationAuthority({
+        db,
+        workSessions,
+        connectionContext,
+        workspaceId,
+        activeWorkSessionId: activeWorkspaceWorkSessionId(workspaceId),
+      });
+      if (!originMutation.ok) {
+        throw new WorkspaceMutationAuthorityError(
+          workspaceId,
+          originMutation.code === "origin_editing_lease_required" ? "workspace_lease_lost" : "workspace_binding_denied",
+          `${originMutation.code}: ${originMutation.message}`,
+          false,
         );
       }
     }

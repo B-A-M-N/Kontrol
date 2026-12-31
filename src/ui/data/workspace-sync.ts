@@ -465,7 +465,22 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       recentActivity?: AgentActivityEvent[];
       hasMission: boolean;
       auditCompleteness?: WorkSessionViewState["auditCompleteness"];
-      latestSubmission?: { submissionId: string; submissionNumber: number; status: string; additions: number; removals: number; diffSha256?: string; reviewEpoch?: number };
+      originReturn?: WorkSessionViewState["originReturn"];
+      latestSubmission?: {
+        submissionId: string;
+        submissionNumber: number;
+        status: string;
+        additions: number;
+        removals: number;
+        diffSha256?: string;
+        reviewEpoch?: number;
+        deliveryState?: ReviewSubmissionView["deliveryState"];
+        handoffId?: string;
+        handoffStatus?: string;
+        authorOriginId?: string;
+        authorLabel?: string;
+        identityAssurance?: string;
+      };
       latestFeedback?: { id: string; submissionId?: string; verdict: string; comments?: string; reviewerId?: string };
       missionSummary?: { objective?: string; status?: string; cycleNumber?: number; maxCycles?: number };
       pendingApprovals?: Array<{
@@ -501,6 +516,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       view.runId = snap.runId ?? view.runId;
       view.lastHeartbeatAt = snap.lastHeartbeatAt;
       view.execution = snap.execution;
+      view.originReturn = snap.originReturn;
       view.agentPtys = snap.agentPtys ?? [];
       view.reviewLoop = snap.reviewLoop;
       view.auditCompleteness = snap.auditCompleteness;
@@ -588,6 +604,12 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
         reviewEpoch: snap.latestSubmission.reviewEpoch,
         diffSha256: snap.latestSubmission.diffSha256,
         status: snap.latestSubmission.status,
+        deliveryState: snap.latestSubmission.deliveryState ?? existingSubmission?.deliveryState,
+        handoffId: snap.latestSubmission.handoffId ?? existingSubmission?.handoffId,
+        handoffStatus: snap.latestSubmission.handoffStatus ?? existingSubmission?.handoffStatus,
+        authorOriginId: snap.latestSubmission.authorOriginId ?? existingSubmission?.authorOriginId,
+        authorLabel: snap.latestSubmission.authorLabel ?? existingSubmission?.authorLabel,
+        identityAssurance: snap.latestSubmission.identityAssurance ?? existingSubmission?.identityAssurance,
         files: existingSubmission?.files ?? [],
         patch: existingSubmission?.patch ?? "",
         fileCount: existingSubmission?.fileCount ?? 0,

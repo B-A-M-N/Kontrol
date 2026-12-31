@@ -57,7 +57,7 @@ export function createWorkSessionQueries(db: DatabaseHandle, deps: {
     listLiveWorkSessions(workspaceSessionId?: string, limit = 50): WorkSession[] {
       const liveState = or(
         sql`${workSessions.runtimeState} = 'running'`,
-        sql`${workSessions.runtimeState} = 'pending' AND ${workSessions.status} IN ('in_progress', 'drafting', 'resuming') AND datetime(${workSessions.updatedAt}) >= datetime('now', '-1 hour')`,
+        sql`${workSessions.runtimeState} = 'pending' AND ${workSessions.status} IN ('in_progress', 'resuming') AND datetime(${workSessions.updatedAt}) >= datetime('now', '-1 hour')`,
       );
       const projectId = workspaceSessionId ? projectIdForWorkspace(workspaceSessionId) : undefined;
       const condition = workspaceSessionId
@@ -170,8 +170,8 @@ export function createWorkSessionQueries(db: DatabaseHandle, deps: {
             : filter === "stale_pending_review"
               ? "ws.status in ('awaiting_review', 'review_in_progress') and datetime(ws.updated_at) < datetime('now', '-30 days')"
             : filter === "live"
-              ? "(ws.runtime_state = 'running' or (ws.runtime_state = 'pending' and ws.status in ('in_progress', 'drafting', 'resuming') and datetime(ws.updated_at) >= datetime('now', '-1 hour')))"
-              : "(ws.runtime_state in ('running', 'pending', 'detached', 'stale', 'orphaned') or ws.status in ('awaiting_review', 'review_in_progress', 'changes_requested')) and not (ws.status in ('awaiting_review', 'review_in_progress') and datetime(ws.updated_at) < datetime('now', '-30 days'))"}
+              ? "(ws.runtime_state = 'running' or (ws.runtime_state = 'pending' and ws.status in ('in_progress', 'resuming') and datetime(ws.updated_at) >= datetime('now', '-1 hour')))"
+              : "((ws.runtime_state in ('running', 'pending', 'detached', 'stale', 'orphaned') and ws.status <> 'drafting') or ws.status in ('awaiting_review', 'review_in_progress', 'changes_requested')) and not (ws.status in ('awaiting_review', 'review_in_progress') and datetime(ws.updated_at) < datetime('now', '-30 days'))"}
         order by ws.updated_at desc, ws.id desc
         limit ?
       `;
@@ -281,7 +281,7 @@ export function createWorkSessionQueries(db: DatabaseHandle, deps: {
         .from(workSessions)
         .where(or(
           sql`${workSessions.runtimeState} = 'running'`,
-          sql`${workSessions.runtimeState} = 'pending' AND ${workSessions.status} IN ('in_progress', 'drafting', 'resuming') AND datetime(${workSessions.updatedAt}) >= datetime('now', '-1 hour')`,
+          sql`${workSessions.runtimeState} = 'pending' AND ${workSessions.status} IN ('in_progress', 'resuming') AND datetime(${workSessions.updatedAt}) >= datetime('now', '-1 hour')`,
         ))
         .get();
       return result?.count ?? 0;
@@ -311,7 +311,7 @@ export function createWorkSessionQueries(db: DatabaseHandle, deps: {
     }> {
       const liveState = or(
         sql`${workSessions.runtimeState} = 'running'`,
-        sql`${workSessions.runtimeState} = 'pending' AND ${workSessions.status} IN ('in_progress', 'drafting', 'resuming') AND datetime(${workSessions.updatedAt}) >= datetime('now', '-1 hour')`,
+        sql`${workSessions.runtimeState} = 'pending' AND ${workSessions.status} IN ('in_progress', 'resuming') AND datetime(${workSessions.updatedAt}) >= datetime('now', '-1 hour')`,
       );
       const projectId = workspaceSessionId ? projectIdForWorkspace(workspaceSessionId) : undefined;
       const condition = workspaceSessionId

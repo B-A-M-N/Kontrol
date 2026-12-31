@@ -255,8 +255,52 @@ export function registerRunRoutes(
         });
 
         // Delegate the state transition to the authoritative workflow service.
+        // P0-4: Enforced / reviewer-gated work sessions MUST NEVER bypass the
+        // authoritative reviewWorkflow via a raw session-store fallback.
+        const requiresAuthoritativeWorkflow =
+          session.workflowMode === "kontrol_enforced"
+          || session.completionPolicy === "reviewer_approval_required"
+          || session.completionPolicy === "webui_approval_required";
+        if (!reviewWorkflow && requiresAuthoritativeWorkflow) {
+          agentRegistry.updateRun(run.runId, {
+            status: "failed",
+            errorMessage: "Authoritative reviewWorkflow service is required for enforced review submissions.",
+            finishedAt: new Date().toISOString(),
+          });
+          res.status(503).json({
+            agent_name,
+            run_id: run.runId,
+            status: "failed",
+            error: { message: "Authoritative reviewWorkflow service is unavailable; refusing enforced submission fallback." },
+            output: [],
+            created_at: run.createdAt,
+            finished_at: new Date().toISOString(),
+          });
+          return;
+        }
+        const latestAttempt = agentRegistry.getLatestDispatchAttemptForRun?.(run.runId);
         const submitted = reviewWorkflow
-          ? await reviewWorkflow.submitForReview({ workSessionId: session.id, diff: review.patch, message: taskText || review.result, summaryJson: JSON.stringify(review.summary), files: review.summary.files, changedFiles: review.files, additions: review.summary.additions, removals: review.summary.removals, snapshotKind: review.snapshotKind, snapshotRef: review.snapshotRef, snapshotCommit: review.snapshotCommit })
+          ? await reviewWorkflow.submitForReview({
+              workSessionId: session.id,
+              diff: review.patch,
+              message: taskText || review.result,
+              summaryJson: JSON.stringify(review.summary),
+              files: review.summary.files,
+              changedFiles: review.files,
+              additions: review.summary.additions,
+              removals: review.summary.removals,
+              snapshotKind: review.snapshotKind,
+              snapshotRef: review.snapshotRef,
+              snapshotCommit: review.snapshotCommit,
+              invocationOrigin: "worker",
+              producer: {
+                runId: run.runId,
+                attemptNumber: latestAttempt?.attemptNumber ?? run.attemptNumber ?? 1,
+                agentId: latestAttempt?.agentId ?? run.agentId,
+                ...(latestAttempt?.dispatchIdempotencyKey ? { dispatchIdempotencyKey: latestAttempt.dispatchIdempotencyKey } : {}),
+                ...(latestAttempt?.executionIdentitySha256 ? { executionIdentitySha256: latestAttempt.executionIdentitySha256 } : {}),
+              },
+            })
           : (() => {
               const s = workSessions.submitForReview({ workSessionId: session.id, diff: review.patch, message: taskText || review.result, summaryJson: JSON.stringify(review.summary), files: review.files, snapshotKind: review.snapshotKind, snapshotRef: review.snapshotRef, snapshotCommit: review.snapshotCommit });
               return { submissionId: s.id, submissionNumber: s.submissionNumber, diffSha256: s.diffSha256, reviewEpoch: s.reviewEpoch };

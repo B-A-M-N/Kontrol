@@ -429,7 +429,6 @@ try {
         continuations.markDelivered({ id: cont.id, expectedStatus: "claimed", claimOwner: "worker-r11", targetRunId: runId }),
         true,
       );
-      continuations.markCompleted(cont.id);
 
       writeFileSync(join(repoDir, "src", "r11.ts"), "export const r = 2;\n", "utf8");
       const snap2 = await checkpoints.reviewChanges({ workspaceId: ws.id, root: ws.root, since: "workspace_open" });
@@ -442,6 +441,7 @@ try {
         changedFiles: snap2.files,
         message: "R11 round 2",
         producer: { runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
+        continuationBinding: { continuationId: cont.id, feedbackId: cont.reviewId, workSessionId: session.id, producerRunId: runId, expectedStatus: "dispatched" },
       });
       const claim2 = claims.claim({ principalRole: "reviewer", authenticatedPrincipalId: "rev-r11", connectionContext: reviewerConn });
       assert.equal(claim2.ok, true);

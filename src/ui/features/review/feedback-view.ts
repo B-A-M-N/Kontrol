@@ -151,11 +151,105 @@ export function renderFeedbackFormForSubmission(view: WorkSessionViewState, subm
     return btn;
   };
 
+  const hasOriginIdentity = Boolean(
+    submission.authorOriginId
+    || submission.authorLabel
+    || view.originReturn?.authorOriginId
+    || view.originReturn?.assigneeOriginId,
+  );
+  const requestChangesLabel = hasOriginIdentity
+    ? "Return to submitting agent"
+    : "Request Changes";
   buttonRow.append(
     makeButton("approve", view.mission ? "Check Mission Approval" : "Approve", "approve"),
-    makeButton("changes_requested", "Request Changes", "changes"),
+    makeButton("changes_requested", requestChangesLabel, "changes"),
     makeButton("reject", "Reject", "reject"),
   );
+
+  const authorLabel = submission.authorLabel ?? view.originReturn?.authorLabel;
+  const authorAssurance = submission.identityAssurance ?? view.originReturn?.authorAssurance;
+  const assigneeOriginId = view.originReturn?.assigneeOriginId;
+  const assigneeGeneration = view.originReturn?.assigneeGeneration;
+  const deliveryState = submission.deliveryState ?? view.originReturn?.deliveryState;
+  if (authorLabel || submission.authorOriginId || assigneeOriginId || deliveryState) {
+    const authorBits = [
+      authorLabel ? `Author: ${authorLabel}` : undefined,
+      authorAssurance ? `[${authorAssurance}]` : undefined,
+      assigneeOriginId ? `Assignee: ${assigneeOriginId.slice(0, 14)}${assigneeGeneration ? ` (gen ${assigneeGeneration})` : ""}` : undefined,
+      deliveryState ? `Delivery: ${deliveryState}` : undefined,
+    ].filter(Boolean).join(" · ");
+    container.append(element("div", { className: "feedback-origin-meta muted", text: `${authorBits}. Default action returns revisions to the submitting agent.` }));
+  }
+
+  // Corrective Review 95884e88 Item 1: Distinct authorized reassignment dialog
+  // gated strictly by `reassignOnChangesRequested` (independent of standalone
+  // `handoff`, which remains restricted during awaiting_review). Uses ONLY
+  // server-projected accepted, unexpired invitations — never free-form IDs.
+  const reassignCap = view.reviewerActions?.reassignOnChangesRequested;
+  if (reassignCap?.enabled && assigneeOriginId && assigneeGeneration !== undefined) {
+    const invitations = view.originReturn?.acceptedTransferInvitations ?? [];
+    const reassignDetails = document.createElement("details");
+    reassignDetails.className = "feedback-reassign-dialog";
+    const summary = document.createElement("summary");
+    summary.className = "feedback-reassign-toggle";
+    summary.textContent = "Reassign to verified alternate agent…";
+    if (invitations.length === 0) {
+      const emptyNote = element("div", {
+        className: "feedback-reassign-empty muted",
+        text: "No accepted unexpired transfer invitations for this session and source generation. Issue and accept a transfer invitation first.",
+      });
+      reassignDetails.append(summary, emptyNote);
+    } else {
+      const select = document.createElement("select");
+      select.className = "feedback-reassign-invitation";
+      for (const inv of invitations) {
+        const opt = document.createElement("option");
+        opt.value = inv.invitationId;
+        opt.textContent = `${inv.destinationLabel} [${inv.identityAssurance}] — expires ${inv.expiresAt}`;
+        select.append(opt);
+      }
+      const reasonInput = document.createElement("input");
+      reasonInput.type = "text";
+      reasonInput.className = "feedback-reassign-reason";
+      reasonInput.placeholder = "Reassignment reason";
+      const reassignBtn = element("button", {
+        className: "feedback-btn reassign",
+        type: "button",
+        text: "Request Changes & Reassign",
+      });
+      reassignBtn.disabled = baseDisabled("changes_requested");
+      reassignBtn.addEventListener("click", () => {
+        const selected = invitations.find((inv) => inv.invitationId === select.value);
+        if (!selected) {
+          view.feedbackStateBySubmission.set(submissionId, "error");
+          view.feedbackErrorBySubmission.set(submissionId, "Select an accepted transfer invitation before reassigning.");
+          host.render();
+          return;
+        }
+        void submitFeedbackForSubmission(
+          view,
+          submission,
+          "changes_requested",
+          textarea.value.trim() || undefined,
+          false,
+          {
+            invitationId: selected.invitationId,
+            toOriginId: selected.destinationOriginId,
+            expectedSourceGeneration: assigneeGeneration,
+            expectedDestinationGeneration: selected.destinationOriginGeneration,
+            ...(reasonInput.value.trim() ? { reason: reasonInput.value.trim() } : { reason: selected.reason }),
+          },
+        );
+      });
+      reassignDetails.append(summary, select, reasonInput, reassignBtn);
+    }
+    container.append(reassignDetails);
+  } else if (reassignCap && !reassignCap.enabled && reassignCap.reason && hasOriginIdentity) {
+    container.append(element("div", {
+      className: "feedback-reassign-disabled muted",
+      text: `Reassignment unavailable: ${reassignCap.reason}`,
+    }));
+  }
 
   const decisionReasons = [...new Set([view.reviewerActions?.approve, view.reviewerActions?.requestChanges, view.reviewerActions?.reject]
     .filter((action) => action && !action.enabled && action.reason)

@@ -1,14 +1,17 @@
-/** Immutable context-transfer packet for an ACP work-session handoff. */
+/** Immutable context-transfer packet for an ACP or MCP-origin work-session handoff. */
 import { createHash } from "node:crypto";
 import type { MissionLedger } from "../mission-ledger.js";
-import type { WorkSessionManager } from "../work-sessions.js";
+import type { WorkSession, WorkSessionManager } from "../work-sessions.js";
 import type { PersistentAcpRun } from "../acp-registry.js";
 
 export interface BuildContextTransferInput {
   transferId: string;
   sessionId: string;
   sessionTitle?: string;
-  run: PersistentAcpRun;
+  run?: PersistentAcpRun;
+  session?: Pick<WorkSession, "taskContract" | "title" | "reviewEpoch">;
+  remainingRounds?: number;
+  allowedTools?: string[];
   workSessions: Pick<WorkSessionManager, "getLatestSubmission" | "getLatestFeedback">;
   missionLedger?: Pick<MissionLedger, "getPacket">;
   reason?: string;
@@ -29,17 +32,25 @@ export function buildContextTransferPacket(input: BuildContextTransferInput) {
       status: criteriaById.get(criterion.id)?.status ?? "pending",
       priority: criterion.priority,
     }));
+  const originalTask = run?.inputTask
+    ?? run?.inputPreview
+    ?? input.session?.taskContract?.originalTask
+    ?? input.sessionTitle
+    ?? input.session?.title
+    ?? "Continue the existing work session.";
   const packet = {
     version: 1,
     transferId: input.transferId,
     workSessionId: sessionId,
-    task: run.inputTask ?? run.inputPreview ?? input.sessionTitle ?? "Continue the existing work session.",
-    taskSha256: run.inputTaskSha256,
-    taskComplete: run.inputTask !== undefined,
+    task: originalTask,
+    taskSha256: run?.inputTaskSha256 ?? createHash("sha256").update(originalTask).digest("hex"),
+    taskComplete: run ? run.inputTask !== undefined : Boolean(input.session?.taskContract?.originalTask),
     priorWork: {
-      latestRunId: run.runId,
-      latestRunOutput: run.outputPreview,
-      latestRunOutputTruncated: (run.outputPreview?.length ?? 0) >= 2000,
+      ...(run ? {
+        latestRunId: run.runId,
+        latestRunOutput: run.outputPreview,
+        latestRunOutputTruncated: (run.outputPreview?.length ?? 0) >= 2000,
+      } : {}),
       latestSubmission: latestSubmission ? {
         submissionId: latestSubmission.id,
         message: latestSubmission.message,
@@ -65,6 +76,8 @@ export function buildContextTransferPacket(input: BuildContextTransferInput) {
       createdAt: latestFeedback.createdAt,
     } : undefined,
     unresolvedRequirements,
+    ...(input.remainingRounds !== undefined ? { remainingRounds: input.remainingRounds } : {}),
+    ...(input.allowedTools ? { allowedTools: input.allowedTools } : {}),
     reason: input.reason,
     createdAt: (input.now?.() ?? new Date()).toISOString(),
   };

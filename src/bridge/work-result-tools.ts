@@ -42,6 +42,8 @@ import {
 } from "./shared.js";
 import { resolveLogicalTerminalOutcome } from "../work-session-lifecycle.js";
 import { TERMINAL_STATUSES as TERMINAL_WORK_SESSION_STATUSES } from "../review-workflow.js";
+import { createMcpOriginStore, formatSafeAuthorLabel } from "../mcp-origin/origin-store.js";
+import { createOriginReturnInboxStore } from "../mcp-origin/return-inbox-store.js";
 import { z } from "zod/v4";
 
 function parseJsonSafe(text: string | undefined): Record<string, unknown> {
@@ -118,6 +120,95 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const supervisor = config.supervisorRuns?.getByWorkSession(sessionId);
   const mission = config.missionLedger?.getMissionByWorkSession(sessionId);
   const missionPacket = mission ? config.missionLedger?.getPacket(sessionId) : undefined;
+  const activeRoute = config.reviewRoutes?.getRouteBySession(sessionId);
+  const originReturn = (() => {
+    if (!config.db) return undefined;
+    const originStore = createMcpOriginStore(config.db);
+    const originInbox = createOriginReturnInboxStore(config.db);
+    const authorOrigin = session.authorOriginId ? originStore.getOrigin(session.authorOriginId) : undefined;
+    const assigneeOrigin = session.activeOriginId ? originStore.getOrigin(session.activeOriginId) : authorOrigin;
+    const deliveries = [...originInbox.listForSession(sessionId)].sort((a, b) =>
+      (a.reviewEpoch - b.reviewEpoch)
+      || a.createdAt.localeCompare(b.createdAt)
+      || a.id.localeCompare(b.id),
+    );
+    const latestDelivery = deliveries[deliveries.length - 1];
+    if (!authorOrigin && !assigneeOrigin && !latestDelivery && !session.requiredReviewTarget) return undefined;
+    const hasMigrationConflict = originInbox.hasUnresolvedMigrationConflict(sessionId);
+    const nextPermittedAction = (() => {
+      if (hasMigrationConflict) return "owner_reconcile_migration_conflict";
+      if (assigneeOrigin?.status === "reconnect_requires_rebind") return "rebind_client_origin";
+      if (latestDelivery?.status === "quarantined") return "owner_reconcile_quarantined_delivery";
+      // Corrective Review G: Terminal notices NEVER advertise `claim_review_work`;
+      // they offer acknowledgement only (or `none` once resolved).
+      if (latestDelivery?.kind === "terminal_notice") {
+        return latestDelivery.status === "available" ? "acknowledge_review_work" : "none";
+      }
+      if (
+        session.requiredReviewTarget === "webui"
+        && (!activeRoute || activeRoute.status !== "active")
+        && session.status !== "approved"
+        && session.status !== "rejected"
+        && session.status !== "cancelled"
+        && session.status !== "failed"
+      ) {
+        return "configure_review_loop";
+      }
+      if (session.status === "awaiting_review" || session.status === "in_review") {
+        return "provide_review_feedback";
+      }
+      if (latestDelivery?.kind === "continuation") {
+        if (latestDelivery.status === "available") return "claim_review_work";
+        if (latestDelivery.status === "claimed") return "acknowledge_review_work_or_submit_revision";
+        if (latestDelivery.status === "acknowledged") return "submit_for_review";
+      }
+      if (session.status === "changes_requested" || session.status === "resuming") {
+        return "redrive_origin_delivery";
+      }
+      if (session.status === "in_progress") return "submit_for_review";
+      return "none";
+    })();
+    const blockedReason = hasMigrationConflict
+      ? "migration_conflict_blocked"
+      : assigneeOrigin?.status === "reconnect_requires_rebind"
+        ? (assigneeOrigin.rebindRequiredReason ?? "reconnect_requires_rebind")
+        : latestDelivery?.status === "quarantined"
+          ? "quarantined_legacy_target"
+          : session.requiredReviewTarget === "webui" && (!activeRoute || activeRoute.status !== "active")
+            ? (activeRoute ? `required_route_${activeRoute.status}` : "required_route_missing")
+            : undefined;
+    return {
+      ...(authorOrigin ? {
+        authorOriginId: authorOrigin.id,
+        authorLabel: formatSafeAuthorLabel(authorOrigin),
+        authorAssurance: authorOrigin.identityAssurance,
+      } : {}),
+      ...(assigneeOrigin ? {
+        assigneeOriginId: assigneeOrigin.id,
+        assigneeGeneration: assigneeOrigin.bindingGeneration,
+        assigneeStatus: assigneeOrigin.status,
+      } : {}),
+      ...(session.requiredReviewTarget ? { requiredReviewTarget: session.requiredReviewTarget } : {}),
+      ...(activeRoute ? {
+        routeId: activeRoute.id,
+        routeStatus: activeRoute.status,
+        routeTransport: activeRoute.deliveryTransport,
+        routeEpoch: activeRoute.routeEpoch,
+      } : {}),
+      ...(latestDelivery ? {
+        deliveryId: latestDelivery.id,
+        deliveryKind: latestDelivery.kind,
+        deliveryState: latestDelivery.status,
+        claimGeneration: latestDelivery.claimGeneration,
+        ...(latestDelivery.claimExpiresAt ? { deadlineAt: latestDelivery.claimExpiresAt } : {}),
+        ...(latestDelivery.acknowledgedAt ? { lastReceiptAt: latestDelivery.acknowledgedAt } : {}),
+        ...(latestDelivery.resultingSubmissionId ? { resultingSubmissionId: latestDelivery.resultingSubmissionId } : {}),
+        ...(latestDelivery.transferId ? { transferId: latestDelivery.transferId } : {}),
+      } : {}),
+      ...(blockedReason ? { blockedReason } : {}),
+      nextPermittedAction,
+    };
+  })();
   const missionReceipt = config.missionLedger?.getResultReceipt(sessionId);
   const directReportEvent = readBoundDirectAuditReport(config.eventStore, latestSubmission);
   const observedToolEvents = config.workSessions.getSuccessfulInspectionEvents?.(sessionId)
@@ -279,6 +370,7 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
       ...(logical.reconciliationRequired ? { reconciliationRequired: true } : {}),
     },
     auditCompleteness,
+    ...(originReturn ? { originReturn } : {}),
     failures,
   };
 }
@@ -461,6 +553,29 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           evidenceReferences: z.array(z.string()),
           blockingReasons: z.array(z.string()),
         }),
+        originReturn: z.object({
+          authorOriginId: z.string().optional(),
+          authorLabel: z.string().optional(),
+          authorAssurance: z.string().optional(),
+          assigneeOriginId: z.string().optional(),
+          assigneeGeneration: z.number().int().optional(),
+          assigneeStatus: z.string().optional(),
+          requiredReviewTarget: z.string().optional(),
+          routeId: z.string().optional(),
+          routeStatus: z.string().optional(),
+          routeTransport: z.string().optional(),
+          routeEpoch: z.number().int().optional(),
+          deliveryId: z.string().optional(),
+          deliveryKind: z.string().optional(),
+          deliveryState: z.string().optional(),
+          claimGeneration: z.number().int().optional(),
+          deadlineAt: z.string().optional(),
+          lastReceiptAt: z.string().optional(),
+          resultingSubmissionId: z.string().optional(),
+          transferId: z.string().optional(),
+          blockedReason: z.string().optional(),
+          nextPermittedAction: z.string().optional(),
+        }).optional(),
         failures: z.array(z.object({ source: z.string(), message: z.string() })),
         nextAction: z.string().optional(),
       },

@@ -7,6 +7,7 @@ export type EffectiveMcpProfile =
   | "interactive_reviewer"
   | "browser_reviewer"
   | "external_invocation_reviewer"
+  | "origin_recovery"
   | "worker"
   | "participant"
   | "peer";
@@ -49,6 +50,12 @@ export interface ConnectionContext {
   webuiProvider?: string;
   /** Canonical authenticated connector identity derived from existing connection auth metadata. */
   connectorIdentity?: string;
+  /** Server-verified unique connector/transport instance ID for MCP submitting origins (never client-declared labels). */
+  connectorInstanceId?: string;
+  /** Origin ID presented on the host channel (`x-kontrol-origin-id`) for reconnect/resume. */
+  presentedOriginId?: string;
+  /** Host-held origin resume secret (`x-kontrol-origin-resume-token`); NEVER log, persist plaintext, or echo in cards/prompts/events/receipts. */
+  presentedOriginResumeToken?: string;
   /**
    * Server-issued or server-validated durable owner context ID.
    * Never derived from client-supplied conversation headers.

@@ -22,6 +22,12 @@ export type ReviewSubmissionView = {
   submissionNumber: number;
   reviewEpoch?: number;
   status: string;
+  deliveryState?: "awaiting_review" | "queued" | "delivered" | "claimed" | "blocked";
+  handoffId?: string;
+  handoffStatus?: string;
+  authorOriginId?: string;
+  authorLabel?: string;
+  identityAssurance?: string;
   diffSha256?: string;
   patch: string;
   files: ReviewFile[];
@@ -247,6 +253,7 @@ export interface ReviewerActionsView {
   reject: ReviewerActionView;
   cancel: { enabled: boolean; confirmationRequired: boolean };
   handoff: ReviewerActionView;
+  reassignOnChangesRequested?: ReviewerActionView;
   configureReviewRoute?: { enabled: boolean };
   pauseReviewRoute?: { enabled: boolean; expectedRevision?: number };
   resumeReviewRoute?: { enabled: boolean; expectedRevision?: number };
@@ -260,7 +267,7 @@ export interface HandoffTransferView {
   fromAgent?: string;
   toAgent: string;
   toAgentId?: string;
-  state: "requested" | "quiescing_source" | "destination_ready" | "committed" | "retry_safe" | "reconciliation_required" | "blocked";
+  state: "requested" | "quiescing_source" | "destination_ready" | "committed" | "retry_safe" | "reconciliation_required" | "blocked" | "aborted";
   detail?: string;
   updatedAt: string;
 }
@@ -303,6 +310,30 @@ export interface ExternalInvocationProjection {
   availableActions?: string[];
 }
 
+export interface AcceptedTransferInvitationView {
+  invitationId: string;
+  destinationOriginId: string;
+  destinationOriginGeneration: number;
+  destinationLabel: string;
+  identityAssurance: string;
+  expiresAt: string;
+  reason: string;
+}
+
+export interface OriginReturnView {
+  authorOriginId?: string;
+  authorLabel?: string;
+  authorAssurance?: string;
+  assigneeOriginId?: string;
+  assigneeGeneration?: number;
+  assigneeStatus?: string;
+  deliveryId?: string;
+  deliveryKind?: string;
+  deliveryState?: string;
+  requiredReviewTarget?: string;
+  acceptedTransferInvitations?: AcceptedTransferInvitationView[];
+}
+
 export interface WorkSessionViewState {
   workspaceSessionId: string;
   workSessionId: string;
@@ -314,6 +345,7 @@ export interface WorkSessionViewState {
   updatedAt?: string;
   lastHeartbeatAt?: string;
   execution?: ExecutionView;
+  originReturn?: OriginReturnView;
   auditCompleteness?: AuditCompletenessView;
   agentPtys?: Array<{
     processSessionId: string;

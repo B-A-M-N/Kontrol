@@ -624,13 +624,14 @@ export async function dispatchAcpContinuation(
         if (admission.kind === "admit_next_attempt") return null;
         if (admission.kind === "obsolete") {
           supersedeContinuation(ctx.config, claimed.id, claimed.sessionId, admission.reason);
-          outboxEvent ? ctx.config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
           return "completed";
         }
         if (admission.kind === "deliver_to_live_worker") {
           ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
-          outboxEvent ? ctx.config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
-          return "completed";
+          if (outboxEvent) {
+            ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), 5_000, "Live waiter active; deferring outbox acknowledgement until durable consumption.");
+          }
+          return "deferred";
         }
         if (admission.kind === "defer_source_active") {
           ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
@@ -868,7 +869,6 @@ export async function dispatchAcpContinuation(
             ...(resolvedAcceptedIdentity?.executionIdentitySha256 ? { executionIdentitySha256: resolvedAcceptedIdentity.executionIdentitySha256 } : {}),
           },
         });
-        outboxEvent ? ctx.config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
         return "completed";
       } catch (error) {
         // Availability failures release the logical outbox row with backoff;

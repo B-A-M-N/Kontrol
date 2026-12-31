@@ -121,7 +121,7 @@ export function registerContinuationTools(server: McpServer, config: BridgeConfi
     "mark_continuation_consumed",
     {
       title: "Mark continuation consumed",
-      description: "Mark a continuation as consumed after acting on it. Prevents the same feedback from being applied twice.",
+      description: "Mark a non-actionable legacy continuation as consumed. Actionable changes_requested corrections cannot be dismissed here and must be resolved via submit_for_review with the bound continuationId.",
       inputSchema: {
         continuationId: z.string().describe("Continuation ID to mark as consumed."),
         clientMutationId: z.string().min(1).max(200).optional(),
@@ -146,9 +146,20 @@ export function registerContinuationTools(server: McpServer, config: BridgeConfi
       // consume a continuation that belongs to a different session.
       const bind = assertWorkerSessionBinding(config, continuation.sessionId);
       if (bind) return bind;
+      if (continuation.verdict === "changes_requested") {
+        return {
+          content: [{ type: "text" as const, text: `Continuation ${continuationId} is an actionable changes_requested correction and cannot be marked consumed directly; submit a linked revision via submit_for_review.` }],
+          structuredContent: { status: "actionable_requires_resubmission" },
+          isError: true,
+        };
+      }
+      const expectedClaimOwner = config.connectionContext?.workerAttemptBinding?.runId
+        ? `live-worker:${continuation.sessionId}:${config.connectionContext.workerAttemptBinding.runId}:att${config.connectionContext.workerAttemptBinding.attemptNumber}${config.connectionContext.workerAttemptBinding.dispatchIdempotencyKey ? `:${config.connectionContext.workerAttemptBinding.dispatchIdempotencyKey}` : ""}`
+        : undefined;
       const completed = config.continuationManager.completeByTool({
         id: continuationId,
         expectedSessionId: continuation.sessionId,
+        ...(expectedClaimOwner ? { expectedClaimOwner } : {}),
       });
       if (!completed.ok) {
         return {

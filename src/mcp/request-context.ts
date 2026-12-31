@@ -19,6 +19,9 @@ export interface McpRequestContext {
   continuityCredentialGeneration?: number;
   /** K-REV-028A: stable logical client identity (instance header) for continuity scoping. */
   stableClientId?: string;
+  /** Corrective Review F: Per-request host-supplied origin proof headers (never leaked across requests). */
+  presentedOriginId?: string;
+  presentedOriginResumeToken?: string;
   onPolicyWaitStart?: (context: PolicyWaitContext) => void | Promise<void>;
   onPolicyWaitEnd?: (context: PolicyWaitContext & { outcome: PolicyWaitOutcome }) => void | Promise<void>;
 }

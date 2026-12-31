@@ -21,6 +21,7 @@ import {
   type ReviewWorkflowDeps,
 } from "./types.js";
 import { approvalLeaseBlock, resolveApprovalLeaseRoot } from "./workspace-boundary.js";
+import { isMigrationConflictBlocked } from "../mcp-origin/migration-conflicts.js";
 
 export interface ValidatedFeedbackPreflight {
   session: any;
@@ -159,6 +160,13 @@ export async function validateFeedbackPreflight(
   }
 
   if (input.verdict === "approve") {
+    if (isMigrationConflictBlocked(db, { sessionId: input.sessionId })) {
+      throw new WorkflowError(
+        `Session ${input.sessionId} has unresolved duplicate-continuation migration conflicts; reconcile before approving.`,
+        "conflict",
+        409,
+      );
+    }
     const coverageBlock = reviewCoverageApprovalBlock(
       currentPending.coverage,
       input.acceptIncompleteCoverage === true,

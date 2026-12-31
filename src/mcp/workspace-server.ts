@@ -172,7 +172,6 @@ export const GENERAL_WORKER_TOOL_NAMES: ReadonlySet<string> = new Set([
   "get_pending_agent_replies",
   "list_agent_messages",
   "get_continuation_prompt",
-  "mark_continuation_consumed",
 ]);
 
 /**
@@ -205,6 +204,27 @@ export const WEBUI_AUTOMATION_TOOL_NAMES = new Set([
  * dispatch, policy approvals, or administrative operations.
  */
 import { CANONICAL_INVOCATION_REVIEWER_TOOL_NAMES } from "../reviewer-invocation/catalog-descriptor.js";
+
+/**
+ * Corrective Review 95884e88 Item 5: Narrow scoped client profile
+ * (`effectiveMcpProfile === "origin_recovery"` / header `x-kontrol-mcp-profile: origin_recovery`)
+ * guaranteeing that even severely capped MCP hosts can discover and invoke
+ * transfer invitation acceptance (`accept_origin_transfer_invitation`),
+ * one-time rebind redemption (`redeem_origin_credential`), and return-inbox
+ * recovery (`resume_review_work`, `claim_review_work`, `acknowledge_review_work`)
+ * without displacing `open_workspace` from the standard 55-tool front slice.
+ */
+export const ORIGIN_RECOVERY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "open_workspace",
+  "start_work_session",
+  "submit_for_review",
+  "await_review_feedback",
+  "resume_review_work",
+  "claim_review_work",
+  "acknowledge_review_work",
+  "accept_origin_transfer_invitation",
+  "redeem_origin_credential",
+]);
 
 /** Narrow MCP tool catalog for external reviewer invocation sessions (K-WAKE-010, K-WAKE-R5-016). */
 export const INVOCATION_REVIEWER_TOOL_NAMES: ReadonlySet<string> = CANONICAL_INVOCATION_REVIEWER_TOOL_NAMES;
@@ -399,6 +419,8 @@ export function createMcpServer(
       ? "external-invocation-reviewer:v1"
       : isWebUiAutomation
         ? "webui-automation:v1"
+        : connectionContext?.effectiveMcpProfile === "origin_recovery"
+          ? "origin-recovery:v1"
         : (connectionContext?.authenticatedRole === "worker" || connectionContext?.effectiveMcpProfile === "worker")
           && !connectionContext?.agentPtyReviewBinding
           && !connectionContext?.workerControlBinding
@@ -444,6 +466,14 @@ export function createMcpServer(
     || connectionContext?.authSource === "external_reviewer_token"
     || connectionContext?.invocationReviewerCatalog === true;
   const effectiveWebUiAutomation = isWebUiAutomation && !isInvocationReviewerCatalog;
+  const isOriginRecoveryCatalog = !peerTools
+    && !isPtyReviewCredential
+    && !isWorkerControlCredential
+    && !isGeneralWorkerConnection
+    && !isParticipantConnection
+    && !isInvocationReviewerCatalog
+    && !effectiveWebUiAutomation
+    && connectionContext?.effectiveMcpProfile === "origin_recovery";
   const canSeeTool = (name: string) => {
     if (peerTools) return peerTools.has(name);
     if (isPtyReviewCredential) return PTY_RELAY_TOOL_NAMES.has(name);
@@ -452,6 +482,7 @@ export function createMcpServer(
     if (isParticipantConnection) return canParticipantSeeToolLive(name);
     if (isInvocationReviewerCatalog) return INVOCATION_REVIEWER_TOOL_NAMES.has(name);
     if (effectiveWebUiAutomation) return WEBUI_AUTOMATION_TOOL_NAMES.has(name);
+    if (isOriginRecoveryCatalog) return ORIGIN_RECOVERY_TOOL_NAMES.has(name);
     return true;
   };
   const registerTool = server.registerTool.bind(server);
@@ -462,7 +493,7 @@ export function createMcpServer(
       ? withExecutionEnvelopeSchema(name, rawDefinition.inputSchema)
       : { inputSchema: rawDefinition.inputSchema, injected: [] as readonly string[] };
     const definition = envelope.injected.length > 0 ? { ...rawDefinition, inputSchema: envelope.inputSchema } : rawDefinition;
-    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isGeneralWorkerConnection || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection
+    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isGeneralWorkerConnection || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection || isOriginRecoveryCatalog
       ? async (args: unknown, extra: unknown) => {
           if (isParticipantConnection) {
             if (!db || !participantStoreForBoundary) {
@@ -626,6 +657,8 @@ export function createMcpServer(
             ? `worker-control:${connectionContext?.workerControlBinding?.bindingId}:${connectionContext?.workerControlBinding?.runId ?? "pty"}`
             : isGeneralWorkerConnection
               ? "worker:v1"
+            : isOriginRecoveryCatalog
+              ? "origin-recovery:v1"
             : peerTools ? `peer:${peerToolProfileKey(connectionContext?.peerCapabilities)}`
               : isParticipantConnection
                 ? `participant:${connectionContext?.authenticatedParticipant?.participantId ?? "unknown"}:${connectionContext?.authenticatedParticipant?.credentialGeneration ?? 0}:${[...(connectionContext?.authenticatedParticipant?.effectiveCapabilities ?? [])].sort().join(",")}`
@@ -635,7 +668,7 @@ export function createMcpServer(
     ListToolsRequestSchema,
     TOOL_LIST_DESCRIPTOR_CACHE_MAX_ENTRIES,
   );
-  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isGeneralWorkerConnection || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection
+  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isGeneralWorkerConnection || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection || isOriginRecoveryCatalog
     ? installToolListFilter(server, ListToolsRequestSchema, canSeeTool)
     : undefined;
   server.server.registerCapabilities({
@@ -654,7 +687,7 @@ export function createMcpServer(
   const toolRegistrationStartedAt = performance.now();
   const mutationPrincipalId = connectionContext?.authenticatedPrincipalId
     || `${connectionContext?.authSource ?? "anonymous"}:${connectionContext?.authenticatedRole ?? "client"}`;
-  const envelope = createToolEnvelope({ config, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor });
+  const envelope = createToolEnvelope({ config, db, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor });
   const { trackToolEvent, resolveObservedSource, prepareForMutation } = envelope;
 
   registerWorkspaceAppResources(server, config, onWorkspaceAppResource);
@@ -707,6 +740,7 @@ export function createMcpServer(
         return { ...observation, binding };
       },
       reviewCheckpoints,
+      processSessions,
       agentRegistry: agentRegistry!,
       eventStore,
       continuationManager: continuationManager!,

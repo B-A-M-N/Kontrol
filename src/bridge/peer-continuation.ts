@@ -160,7 +160,6 @@ export async function tryDispatchPeerContinuation(
           sessionId: claimed.sessionId,
           payload: { continuationId: claimed.id, transport: "peer_pull", peerJobId: peerJob.jobId, peerId: peerJob.peerId },
         });
-        outboxEvent ? ctx.config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
         return { handled: true, outcome: "completed" };
       }
 

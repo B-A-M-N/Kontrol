@@ -33,6 +33,8 @@ import {
   type SubmitForReviewInput,
   type SubmitForReviewResult,
 } from "./types.js";
+import { createMcpOriginStore, formatSafeAuthorLabel } from "../mcp-origin/origin-store.js";
+import { createOriginReturnInboxStore } from "../mcp-origin/return-inbox-store.js";
 
 export function createSubmissionService(deps: ReviewWorkflowDeps) {
   const {
@@ -157,6 +159,103 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           "conflict",
           409,
         );
+      }
+      // P0-1 #4 & Corrective Review C: A session admitted with a required WebUI
+      // review target MUST have its exact authorized review_loop route active at
+      // commit time (allowing benign round-budget edits while rejecting transport,
+      // provider, or owner principal swaps).
+      if (currentForAdmission.requiredReviewTarget === "webui") {
+        if (!admissionRoute || !isReviewLoopRoute || admissionRoute.status !== "active") {
+          throw new WorkflowError(
+            `Required WebUI review route is not active for session ${input.workSessionId} (status=${admissionRoute?.status ?? "missing"}); refusing submission instead of downgrading to an inline card.`,
+            "conflict",
+            409,
+          );
+        }
+        if (currentForAdmission.requiredRouteId && admissionRoute.id !== currentForAdmission.requiredRouteId) {
+          throw new WorkflowError(
+            `Active review route ${admissionRoute.id} does not match required route ${currentForAdmission.requiredRouteId} for session ${input.workSessionId}.`,
+            "conflict",
+            409,
+          );
+        }
+        if (currentForAdmission.requiredRouteTransport && admissionRoute.deliveryTransport !== currentForAdmission.requiredRouteTransport) {
+          throw new WorkflowError(
+            `Active review route transport "${admissionRoute.deliveryTransport}" drifted from required transport "${currentForAdmission.requiredRouteTransport}".`,
+            "conflict",
+            409,
+          );
+        }
+        if (currentForAdmission.requiredRouteProvider && admissionRoute.webuiProvider !== currentForAdmission.requiredRouteProvider) {
+          throw new WorkflowError(
+            `Active review route provider "${admissionRoute.webuiProvider ?? "none"}" drifted from required provider "${currentForAdmission.requiredRouteProvider}".`,
+            "conflict",
+            409,
+          );
+        }
+        if (currentForAdmission.requiredRouteOwnerPrincipalId && admissionRoute.ownerPrincipalId !== currentForAdmission.requiredRouteOwnerPrincipalId) {
+          throw new WorkflowError(
+            `Active review route owner principal drifted from required owner "${currentForAdmission.requiredRouteOwnerPrincipalId}".`,
+            "conflict",
+            409,
+          );
+        }
+      }
+
+      // Corrective Review A: Block automatic submission/rerouting while unresolved
+      // pre-v165 duplicate-continuation migration conflicts exist for this session.
+      const originStore = createMcpOriginStore(db);
+      const originInbox = createOriginReturnInboxStore(db);
+      if (originInbox.hasUnresolvedMigrationConflict(input.workSessionId)) {
+        throw new WorkflowError(
+          `Work session ${input.workSessionId} has unresolved duplicate-continuation migration conflicts; owner reconciliation is required before submitting.`,
+          "conflict",
+          409,
+        );
+      }
+      let verifiedOriginForTx: import("../mcp-origin/types.js").McpClientOrigin | undefined;
+      if (input.invocationOrigin === "client" && currentForAdmission.activeOriginId) {
+        if (!input.originBinding) {
+          throw new WorkflowError(
+            `Work session ${input.workSessionId} is bound to MCP origin ${currentForAdmission.activeOriginId}; exact verified origin binding is required.`,
+            "conflict",
+            403,
+          );
+        }
+        if (input.originBinding.originId !== currentForAdmission.activeOriginId) {
+          const presentedOrigin = originStore.getOrigin(input.originBinding.originId);
+          if (presentedOrigin?.status === "transferred") {
+            throw new WorkflowError(
+              `Origin ${input.originBinding.originId} has been transferred and cannot submit for work session ${input.workSessionId}.`,
+              "conflict",
+              403,
+            );
+          }
+          throw new WorkflowError(
+            `Origin ${input.originBinding.originId} does not match active origin ${currentForAdmission.activeOriginId} for work session ${input.workSessionId}.`,
+            "conflict",
+            403,
+          );
+        }
+        const liveOrigin = originStore.getOrigin(currentForAdmission.activeOriginId);
+        if (!liveOrigin || liveOrigin.status !== "active") {
+          throw new WorkflowError(
+            `Origin ${currentForAdmission.activeOriginId} is ${liveOrigin?.status ?? "missing"} and cannot submit.`,
+            "conflict",
+            403,
+          );
+        }
+        if (
+          liveOrigin.bindingGeneration !== input.originBinding.originGeneration
+          || (currentForAdmission.activeOriginGeneration !== undefined && liveOrigin.bindingGeneration !== currentForAdmission.activeOriginGeneration)
+        ) {
+          throw new WorkflowError(
+            `Origin ${liveOrigin.id} generation ${input.originBinding.originGeneration} is stale (active generation is ${liveOrigin.bindingGeneration}).`,
+            "conflict",
+            409,
+          );
+        }
+        verifiedOriginForTx = liveOrigin;
       }
 
       const correlatedRun = agentRegistry.getRunByWorkSessionId(input.workSessionId);
@@ -349,9 +448,17 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       // Persist explicit submission origin and report digest metadata alongside
       // producer attribution so direct vs delegated submissions are unambiguous.
       let effectiveSummaryJson = input.summaryJson;
-      if (effectiveSummaryJson) {
+      let boundReportSha256: string | undefined;
+      if (input.implementationReport) {
+        boundReportSha256 = createHash("sha256")
+          .update(JSON.stringify(input.implementationReport))
+          .digest("hex");
+      }
+      if (effectiveSummaryJson || input.implementationReport || verifiedOriginForTx) {
         try {
-          const parsedSummary = JSON.parse(effectiveSummaryJson) as Record<string, unknown>;
+          const parsedSummary = effectiveSummaryJson
+            ? JSON.parse(effectiveSummaryJson) as Record<string, unknown>
+            : {};
           if (parsedSummary && typeof parsedSummary === "object" && !Array.isArray(parsedSummary)) {
             if (!parsedSummary.submissionOrigin) {
               parsedSummary.submissionOrigin = shouldBindProducer ? "delegated" : "direct";
@@ -362,8 +469,21 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             if (shouldBindProducer && effectiveProducerAttemptNumber !== undefined && parsedSummary.producerAttemptNumber === undefined) {
               parsedSummary.producerAttemptNumber = effectiveProducerAttemptNumber;
             }
+            if (input.snapshotKind && !parsedSummary.snapshotKind) {
+              parsedSummary.snapshotKind = input.snapshotKind;
+            }
             if (input.snapshotRef && !parsedSummary.snapshotRef) {
               parsedSummary.snapshotRef = input.snapshotRef;
+            }
+            if (verifiedOriginForTx) {
+              parsedSummary.authorOriginId = verifiedOriginForTx.id;
+              parsedSummary.authorOriginGeneration = verifiedOriginForTx.bindingGeneration;
+              parsedSummary.authorLabel = formatSafeAuthorLabel(verifiedOriginForTx);
+              parsedSummary.identityAssurance = verifiedOriginForTx.identityAssurance;
+            }
+            if (input.implementationReport) {
+              parsedSummary.implementationReport = input.implementationReport;
+              parsedSummary.reportSha256 = boundReportSha256;
             }
             effectiveSummaryJson = JSON.stringify(parsedSummary);
           }
@@ -381,18 +501,24 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           )
         : undefined;
 
-      // O25-003 & O26-010: Derive continuation consumption obligation from
-      // authoritative managed work-session state and applicable changes_requested
-      // feedback INDEPENDENTLY of whether the continuation row exists. A missing
-      // required continuation must fail closed as a reconciliation/conflict error,
-      // never become permission to submit.
+      // O25-003, O26-010 & P0-4: Derive continuation consumption obligation from
+      // authoritative work-session state and applicable changes_requested feedback
+      // INDEPENDENTLY of whether the continuation row exists. Applies to BOTH
+      // managed worker origins AND reviewed MCP client origins / kontrol_enforced
+      // sessions so no reviewed revision can bypass its outstanding obligation.
       const isManagedOrigin =
         input.invocationOrigin === "worker"
         || input.invocationOrigin === "review_barrier"
         || (input.invocationOrigin !== "client" && Boolean(correlatedRun || producerAttempt));
+      const isReviewedClientOrigin =
+        input.invocationOrigin === "client"
+        && (Boolean(verifiedOriginForTx) || txSession.workflowMode === "kontrol_enforced");
+      // Corrective Review E: Never treat a bare `completed` flag without a linked
+      // `resultingSubmissionId` as proof that an actionable correction was satisfied,
+      // and NEVER skip the obligation merely because `continuationManager` is absent.
       const feedbackAlreadyCompleted = Boolean(
         latestFeedback?.verdict === "changes_requested"
-        && sessionContinuations.some((c) => c.reviewId === latestFeedback.id && c.status === "completed"),
+        && sessionContinuations.some((c) => c.reviewId === latestFeedback.id && c.status === "completed" && Boolean(c.resultingSubmissionId)),
       );
       const hasActiveChangesRequestedFeedback = Boolean(
         latestFeedback?.verdict === "changes_requested"
@@ -400,18 +526,44 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         && !feedbackAlreadyCompleted,
       );
       const continuationObligationRequired = Boolean(
-        isManagedOrigin
-        && hasActiveChangesRequestedFeedback
-        && Boolean(continuationManager),
+        (isManagedOrigin || isReviewedClientOrigin)
+        && hasActiveChangesRequestedFeedback,
       );
+
+      if (continuationObligationRequired && !continuationManager) {
+        throw new WorkflowError(
+          `Resubmission for feedback "${latestFeedback!.id}" requires continuation verification, but the continuation manager is unavailable; refusing submission.`,
+          "conflict",
+          409,
+        );
+      }
 
       // O26-010: Missing required continuation record -> explicit reconciliation/conflict error.
       if (continuationObligationRequired && !outstandingContinuation) {
         throw new WorkflowError(
-          `Managed resubmission for feedback "${latestFeedback!.id}" requires an active continuation record, but none exists; reconciliation required.`,
+          `Resubmission for feedback "${latestFeedback!.id}" requires an active continuation record, but none exists; reconciliation required.`,
           "conflict",
           409,
         );
+      }
+
+      // P0-4: For reviewed MCP client origins with an active inbox delivery,
+      // require exact continuationId + active claimGeneration (verified inside this tx).
+      if (isReviewedClientOrigin && continuationObligationRequired && verifiedOriginForTx) {
+        if (!input.continuationBinding) {
+          throw new WorkflowError(
+            `Reviewed client revision requires explicit continuationId matching active changes_requested feedback "${latestFeedback!.id}".`,
+            "conflict",
+            409,
+          );
+        }
+        if (input.originBinding?.claimGeneration === undefined || input.originBinding.claimGeneration < 1) {
+          throw new WorkflowError(
+            `Reviewed client revision requires an active claimed delivery (claimGeneration); call claim_review_work before submitting a revision.`,
+            "conflict",
+            409,
+          );
+        }
       }
 
       // O24-001, O24-002 & O25-003: Validate continuation binding BEFORE persisting
@@ -602,6 +754,19 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         } : {}),
       });
       input.onTransactionStage?.("after_submission_insert");
+      let recordedOriginLink: import("../mcp-origin/types.js").SubmissionOriginLink | undefined;
+      if (verifiedOriginForTx) {
+        recordedOriginLink = originStore.recordSubmissionOriginLink({
+          submissionId: submission.id,
+          workSessionId: input.workSessionId,
+          origin: verifiedOriginForTx,
+          reviewEpoch: submission.reviewEpoch,
+          snapshotKind: submission.snapshotKind ?? input.snapshotKind,
+          snapshotRef: submission.snapshotRef ?? input.snapshotRef ?? input.snapshotCommit,
+          diffSha256: submission.diffSha256,
+          reportSha256: boundReportSha256,
+        });
+      }
       if (input.directAuditReport) {
         if (session.submittedBy !== "direct-audit" || session.taskKind !== "audit") {
           throw new WorkflowError("Report acceptance requires an exact direct-audit session.", "conflict", 409);
@@ -631,11 +796,26 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           resultingSubmissionId: submission.id,
           claimOwnerIfPending: continuationBinding.expectedClaimOwner,
           claimedAtIfPending: submission.createdAt,
+          consumedAt: submission.createdAt,
         });
         if (!completed.ok) {
           throw new WorkflowError(completed.reason, "conflict", 409);
         }
         consumedContinuationId = completed.continuation.id;
+        // P0-4: Atomically settle the per-origin return inbox item in the same
+        // transaction as the submission & continuation completion.
+        if (verifiedOriginForTx && input.originBinding?.claimGeneration !== undefined) {
+          const settledDelivery = originInbox.resolveForSubmission({
+            continuationId: continuationBinding.continuationId,
+            originId: verifiedOriginForTx.id,
+            originGeneration: verifiedOriginForTx.bindingGeneration,
+            claimGeneration: input.originBinding.claimGeneration,
+            resultingSubmissionId: submission.id,
+          });
+          if (!settledDelivery.ok) {
+            throw new WorkflowError(settledDelivery.message, "conflict", 409);
+          }
+        }
         workSessions.markFeedbackConsumed(input.workSessionId, continuationBinding.feedbackId);
         input.onTransactionStage?.("after_feedback_consumed");
         const nowIso = new Date().toISOString();
@@ -837,6 +1017,13 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           }
         }
       }
+      if (currentForAdmission.requiredReviewTarget === "webui" && !handoff) {
+        throw new WorkflowError(
+          `Required WebUI submission for session ${input.workSessionId} failed to commit an active review handoff; rolling back submission.`,
+          "conflict",
+          409,
+        );
+      }
       if (handoff) {
         appendWorkflowEvent({
           type: "review.handoff.created",
@@ -852,7 +1039,24 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           },
         });
       }
-      return { submission, runId: correlatedRun?.runId, handoff, consumedContinuationId };
+      const deliveryState: SubmitForReviewResult["deliveryState"] = !handoff
+        ? "awaiting_review"
+        : handoff.status === "claimed"
+          ? "claimed"
+          : handoff.status === "ready" || handoff.status === "under_review"
+            ? "delivered"
+            : handoff.status === "blocked"
+              ? "blocked"
+              : "queued";
+      return {
+        submission,
+        runId: correlatedRun?.runId,
+        handoff,
+        deliveryState,
+        consumedContinuationId,
+        recordedOriginLink,
+        boundReportSha256,
+      };
     })();
     eventStore.publishEvents(publishQueue);
 
@@ -862,6 +1066,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       diffSha256: result.submission.diffSha256,
       reviewEpoch: result.submission.reviewEpoch,
       status: "awaiting_review",
+      deliveryState: result.deliveryState,
       runId: result.runId,
       coverageStatus: coverage.status,
       coverage,
@@ -869,6 +1074,12 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       handoffStatus: result.handoff?.status,
       roundNumber: result.handoff?.roundNumber,
       ...(result.consumedContinuationId ? { consumedContinuationId: result.consumedContinuationId } : {}),
+      ...(result.recordedOriginLink ? {
+        authorOriginId: result.recordedOriginLink.originId,
+        authorLabel: result.recordedOriginLink.authorLabel,
+        identityAssurance: result.recordedOriginLink.identityAssurance,
+      } : {}),
+      ...(result.boundReportSha256 ? { reportSha256: result.boundReportSha256 } : {}),
     };
   };
 }

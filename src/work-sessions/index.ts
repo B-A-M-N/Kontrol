@@ -49,13 +49,50 @@ export interface WorkSessionManager {
     workspaceSessionId: string;
     submittedBy: string;
     title?: string;
+    initialStatus?: "in_progress" | "drafting";
     completionPolicy?: CompletionPolicy;
     workflowMode?: "direct" | "kontrol_enforced";
     ownerContextId?: string;
     principalId?: string;
     taskKind?: WorkSessionTaskKind;
     taskContract?: WorkSessionTaskContract;
+    requiredReviewTarget?: "webui" | "native_reviewer";
+    requiredRouteId?: string;
+    requiredRouteTransport?: string;
+    requiredRouteProvider?: string;
+    requiredRouteOwnerPrincipalId?: string;
+    requiredRoutePresetId?: string;
+    requiredRoutePresetRevision?: number;
+    authorOriginId?: string;
+    activeOriginId?: string;
+    activeOriginGeneration?: number;
   }): WorkSession;
+  updateOriginBinding?(
+    id: string,
+    input: {
+      authorOriginId?: string;
+      activeOriginId: string;
+      activeOriginGeneration: number;
+    },
+  ): void;
+  adoptReviewContract?(
+    id: string,
+    input: {
+      completionPolicy: CompletionPolicy;
+      workflowMode: "direct" | "kontrol_enforced";
+      requiredReviewTarget?: "webui" | "native_reviewer";
+      requiredRouteId?: string;
+      requiredRouteTransport?: string;
+      requiredRouteProvider?: string;
+      requiredRouteOwnerPrincipalId?: string;
+      requiredRoutePresetId?: string;
+      requiredRoutePresetRevision?: number;
+      taskKind?: WorkSessionTaskKind;
+      taskContract?: WorkSessionTaskContract;
+      baselineSnapshotKind?: string;
+      baselineSnapshotRef?: string;
+    },
+  ): WorkSession;
   get(id: string): WorkSession | undefined;
   updateAuditCoverage(
     id: string,
@@ -230,6 +267,8 @@ export function createWorkSessionManager(
 
   return {
     create: (input) => sessions.create(input),
+    updateOriginBinding: (id, input) => sessions.updateOriginBinding(id, input),
+    adoptReviewContract: (id, input) => sessions.adoptReviewContract(id, input),
     get: (id) => sessions.get(id),
     updateAuditCoverage: (id, updates) => sessions.updateAuditCoverage(id, updates),
     listByWorkspace: (workspaceSessionId, limit) => sessions.listByWorkspace(workspaceSessionId, limit),

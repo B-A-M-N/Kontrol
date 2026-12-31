@@ -7,11 +7,11 @@
 // migration resumption, corrupt database fail-closed, future version
 // rejection, and backup restoration.
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { migrateDatabase, LATEST_SCHEMA_VERSION, migrationChain as migrations } from "./migrations.js";
+import { inspectDatabaseSchemaContract, migrateDatabase, LATEST_SCHEMA_VERSION, migrationChain as migrations } from "./migrations.js";
 
 function newSqlite(): Database.Database {
   const sqlite = new Database(":memory:");
@@ -348,5 +348,189 @@ console.log("migration-fixtures: v88 historical schema drift repaired without da
   }
 }
 console.log("migration-fixtures: schema contract fails closed on post-migration drift");
+
+// ── Fixture D (Item A): schema-164 -> v165 preserves duplicate review_id continuations,
+//    rehearses backup/restore, rollback on injected failure, and idempotent re-run ──
+{
+  const stateDir = mkdtempSync(join(tmpdir(), "kontrol-mig-v165-"));
+  const dbPath = join(stateDir, "kontrol.sqlite");
+  const backupPath = join(stateDir, "kontrol-v164.backup.sqlite");
+  try {
+    const sqlite = new Database(dbPath);
+    sqlite.pragma("foreign_keys = ON");
+    migrateUpTo(sqlite, 164);
+    const now = "2026-12-30T10:00:00.000Z";
+    sqlite.prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values ('ws_dup', ?, 'active', 'checkout', 'false', ?, ?)")
+      .run(stateDir, now, now);
+    for (const sid of ["sess_dup_1", "sess_dup_2", "sess_dup_3", "sess_clean"]) {
+      sqlite.prepare("insert into work_sessions (id, workspace_session_id, status, completion_policy, workflow_mode, submitted_by, created_at, updated_at) values (?, 'ws_dup', 'changes_requested', 'reviewer_approval_required', 'kontrol_enforced', 'cli', ?, ?)")
+        .run(sid, now, now);
+    }
+    // Group 1: earlier completed (2020) + newer pending (2026) on same review_id
+    sqlite.prepare("insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, prompt_text, status, created_at) values ('c_g1_old', 'sess_dup_1', 'fb_g1', 'ev_g1_a', 1, 'changes_requested', 'old', 'completed', '2020-01-01T00:00:00.000Z')").run();
+    sqlite.prepare("insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, prompt_text, status, created_at) values ('c_g1_new', 'sess_dup_1', 'fb_g1', 'ev_g1_b', 1, 'changes_requested', 'new pending', 'pending', '2026-12-30T09:00:00.000Z')").run();
+    // Group 2: claimed + dispatched with outbox reference
+    sqlite.prepare("insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, prompt_text, status, created_at) values ('c_g2_claimed', 'sess_dup_2', 'fb_g2', 'ev_g2_a', 1, 'changes_requested', 'claimed', 'claimed', ?)").run(now);
+    sqlite.prepare("insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, prompt_text, status, created_at) values ('c_g2_disp', 'sess_dup_2', 'fb_g2', 'ev_g2_b', 1, 'changes_requested', 'dispatched', 'dispatched', ?)").run(now);
+    sqlite.prepare("insert into dispatch_outbox (id, event_type, aggregate_id, aggregate_revision, payload_json, status, attempt_count, available_at, created_at) values ('out_g2', 'continuation.ready', 'c_g2_claimed', 1, '{}', 'pending', 0, ?, ?)").run(now, now);
+    // Group 3: identical timestamps
+    sqlite.prepare("insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, prompt_text, status, created_at) values ('c_g3_a', 'sess_dup_3', 'fb_g3', 'ev_g3_a', 1, 'changes_requested', 'same ts a', 'pending', ?)").run(now);
+    sqlite.prepare("insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, prompt_text, status, created_at) values ('c_g3_b', 'sess_dup_3', 'fb_g3', 'ev_g3_b', 1, 'changes_requested', 'same ts b', 'pending', ?)").run(now);
+    // Clean single row
+    sqlite.prepare("insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, prompt_text, status, created_at) values ('c_clean', 'sess_clean', 'fb_clean', 'ev_clean', 1, 'changes_requested', 'clean', 'pending', ?)").run(now);
+    sqlite.close();
+
+    // Isolated backup before upgrade rehearsal!
+    copyFileSync(dbPath, backupPath);
+
+    // 1. Injected failure test: verify migration rolls back atomically leaving v164 readable!
+    const failPath2 = join(stateDir, "kontrol-fail2.sqlite");
+    copyFileSync(backupPath, failPath2);
+    const failDb2 = new Database(failPath2);
+    failDb2.exec(`
+      create trigger fail_v165_ledger
+      before insert on kontrol_schema_migrations
+      when NEW.version = 165
+      begin select raise(abort, 'injected_v165_ledger_failure'); end;
+    `);
+    assert.throws(() => migrateDatabase(failDb2), /injected_v165_ledger_failure/, "injected v165 failure aborts migration");
+    // Prior v164 schema and all 7 continuation rows remain intact & readable!
+    const vAfterFail = appliedVersions(failDb2);
+    assert.equal(vAfterFail.includes(165), false, "failed v165 is not recorded");
+    assert.equal((failDb2.prepare("select count(*) as c from continuations").get() as { c: number }).c, 7, "all 7 v164 continuations intact after rollback");
+    failDb2.close();
+
+    // 2. Forward upgrade on primary DB preserves EVERY continuation ID without deletion!
+    const upgradeDb = new Database(dbPath);
+    upgradeDb.pragma("foreign_keys = ON");
+    migrateDatabase(upgradeDb);
+
+    const preservedIds = (upgradeDb.prepare("select id from continuations order by id").all() as Array<{ id: string }>).map((r) => r.id);
+    assert.deepEqual(
+      preservedIds,
+      ["c_clean", "c_g1_new", "c_g1_old", "c_g2_claimed", "c_g2_disp", "c_g3_a", "c_g3_b"],
+      "v165 migration preserves exact set of all 7 continuation IDs (ZERO deletes)",
+    );
+    const conflictRows = upgradeDb.prepare("select continuation_id as cid, review_id as rid, has_outbox_ref as hasOutboxRef, disposition from continuation_migration_conflicts order by continuation_id").all() as Array<{
+      cid: string; rid: string; hasOutboxRef: number; disposition: string;
+    }>;
+    assert.equal(conflictRows.length, 6, "all 6 duplicate rows across 3 groups preserved in continuation_migration_conflicts");
+    assert.ok(conflictRows.every((r) => r.disposition === "pending_owner_reconciliation"));
+    assert.equal(conflictRows.find((r) => r.cid === "c_g2_claimed")?.hasOutboxRef, 1, "outbox reference recorded");
+
+    const cleanRow = upgradeDb.prepare("select migration_conflict_group as grp from continuations where id = 'c_clean'").get() as { grp: string | null };
+    assert.equal(cleanRow.grp, null, "clean continuation has NULL conflict group and is covered by partial unique index");
+    // Partial unique index prevents duplicate clean review_id inserts!
+    assert.throws(() => {
+      upgradeDb.prepare("insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, prompt_text, status, created_at) values ('c_clean_dup', 'sess_clean', 'fb_clean', 'ev_clean_2', 1, 'changes_requested', 'dup', 'pending', ?)").run(now);
+    }, /UNIQUE/i, "partial unique index enforces uniqueness on clean rows");
+
+    // 3. Restart idempotence: re-running migrateDatabase is a no-op with same exact set!
+    migrateDatabase(upgradeDb);
+    const afterRerun = (upgradeDb.prepare("select id from continuations order by id").all() as Array<{ id: string }>).map((r) => r.id);
+    assert.deepEqual(afterRerun, preservedIds, "restart migration is strictly idempotent");
+    upgradeDb.close();
+
+    // 4. Backup restoration rehearsal: backup copy remains clean v164 and restores cleanly!
+    const restoredPath = join(stateDir, "kontrol-restored.sqlite");
+    copyFileSync(backupPath, restoredPath);
+    const restoredDb = new Database(restoredPath);
+    assert.equal(Math.max(...appliedVersions(restoredDb)), 164, "backup preserves schema v164");
+    assert.equal((restoredDb.prepare("select count(*) as c from continuations").get() as { c: number }).c, 7);
+    restoredDb.close();
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+}
+console.log("migration-fixtures: v164 -> v165 non-destructive duplicate preservation, rollback, and backup rehearsal passed");
+
+// ── Fixture E (Corrective Review 95884e88 Item 2): disposable database initialized
+//    by earlier candidate 61619a89c027630c (schema 165 without corrective tables)
+//    is explicitly rejected by schema contract BEFORE forward v166 migration,
+//    and upgrades cleanly via v166 without touching production 164. ──
+{
+  const sqlite = newSqlite();
+  try {
+    migrateUpTo(sqlite, 164);
+    const now = "2026-12-30T12:00:00.000Z";
+    // Simulate early candidate 61619a89c027630c schema-165 state: base v165 tables
+    // WITHOUT continuation_migration_conflicts, origin_transfer_invitations,
+    // origin_credential_exchanges, work_session_admission_reservations,
+    // origin_transfer_intents, or required_route_transport, plus a non-partial
+    // continuations_review_id_unique index.
+    sqlite.exec(`
+      alter table work_sessions add column author_origin_id text;
+      alter table work_sessions add column active_origin_id text;
+      alter table work_sessions add column active_origin_generation integer;
+      alter table work_sessions add column required_review_target text;
+      alter table work_sessions add column required_route_preset_id text;
+      alter table work_sessions add column required_route_preset_revision integer;
+      alter table work_sessions add column required_route_id text;
+      alter table continuations add column target_kind text;
+      alter table continuations add column target_origin_id text;
+      alter table continuations add column target_origin_generation integer;
+      alter table continuations add column source_submission_id text;
+      alter table continuations add column transfer_id text;
+      alter table continuations add column claim_generation integer not null default 0;
+      alter table continuations add column claim_expires_at text;
+      create table workspace_review_presets (
+        id text primary key, workspace_project_id text not null, workspace_session_id text,
+        preset_name text not null, review_target text not null default 'webui',
+        delivery_transport text not null default 'native_cdp', webui_provider text,
+        webui_project_binding_id text, webui_project_binding_revision integer,
+        browser_profile_id text, conversation_mode text, settlement_mode text,
+        max_review_rounds integer not null default 3, owner_principal_id text not null,
+        owner_context_id text, status text not null default 'active',
+        revision integer not null default 1, created_at text not null, updated_at text not null
+      );
+      create table mcp_client_origins (
+        id text primary key, workspace_session_id text not null, work_session_id text not null,
+        authenticated_principal_id text not null, owner_context_id text, connector_instance_id text,
+        resume_secret_hash text, resume_secret_salt text, binding_generation integer not null default 1,
+        transport_capabilities_json text not null default '{}', declared_harness text,
+        declared_provider text, declared_model text, declared_agent_id text,
+        identity_assurance text not null default 'unverified', status text not null default 'active',
+        rebind_required_reason text, created_at text not null, updated_at text not null, revoked_at text
+      );
+      create table submission_origin_links (
+        submission_id text primary key, work_session_id text not null, origin_id text not null,
+        binding_generation integer not null, review_epoch integer not null, snapshot_kind text,
+        snapshot_ref text, diff_sha256 text, report_sha256 text, author_label text not null default 'unknown',
+        identity_assurance text not null default 'unverified', created_at text not null
+      );
+      create table origin_return_inbox (
+        id text primary key, kind text not null, work_session_id text not null,
+        workspace_session_id text not null, continuation_id text, feedback_id text,
+        source_submission_id text, review_epoch integer not null default 0, verdict text not null,
+        destination_origin_id text not null, destination_generation integer not null,
+        transfer_id text, status text not null default 'available', claim_generation integer not null default 0,
+        claimed_by_origin_id text, claimed_at text, claim_expires_at text, acknowledged_at text,
+        resolved_at text, resulting_submission_id text, allowed_next_actions_json text not null default '[]',
+        required_actions_json text not null default '[]', prompt_ref text, snapshot_kind text,
+        snapshot_ref text, reviewed_diff_hash text, summary_text text, wake_attempts integer not null default 0,
+        wake_failures integer not null default 0, last_wake_error text, created_at text not null, updated_at text not null
+      );
+      create unique index continuations_review_id_unique on continuations(review_id);
+    `);
+    sqlite.prepare("insert into kontrol_schema_migrations (version, name, applied_at) values (165, 'enforced-mcp-review-origins-and-return-inbox', ?)").run(now);
+
+    // Before v166 forward migration, schema contract MUST refuse this incompatible 165 DB!
+    const preContract = inspectDatabaseSchemaContract(sqlite);
+    assert.equal(preContract.ok, false, "early candidate 61619a89c027630c schema-165 DB is explicitly refused before v166 upgrade");
+    assert.ok(preContract.missing.some((m) => m.table === "continuation_migration_conflicts"));
+
+    // Forward v166 migration cleanly repairs missing tables/columns and partial unique index!
+    migrateDatabase(sqlite);
+    const postContract = inspectDatabaseSchemaContract(sqlite);
+    assert.equal(postContract.ok, true, "forward v166 cleanly upgrades early-165 DB to full schema contract");
+    assert.equal(postContract.appliedVersion, LATEST_SCHEMA_VERSION);
+    assert.deepEqual(postContract.missing, []);
+    const idxDef = sqlite.prepare("select sql from sqlite_master where type = 'index' and name = 'continuations_review_id_unique'").get() as { sql?: string };
+    assert.match(idxDef.sql ?? "", /where\s+migration_conflict_group\s+is\s+null/i, "v166 replaces non-partial unique index with partial unique index");
+  } finally {
+    sqlite.close();
+  }
+}
+console.log("migration-fixtures: early-165 (61619a89) incompatibility refusal + clean v166 forward upgrade passed");
 
 console.log("migration-fixtures.test.ts: all assertions passed");

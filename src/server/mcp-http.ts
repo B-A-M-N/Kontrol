@@ -1797,6 +1797,12 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             ? sessionState.logicalClientId.slice("instance:".length)
             : sessionState.logicalClientId
           : undefined,
+        ...(req.header("x-kontrol-origin-id")?.trim()
+          ? { presentedOriginId: req.header("x-kontrol-origin-id")!.trim() }
+          : {}),
+        ...(req.header("x-kontrol-origin-resume-token")?.trim()
+          ? { presentedOriginResumeToken: req.header("x-kontrol-origin-resume-token")!.trim() }
+          : {}),
         onPolicyWaitStart,
         onPolicyWaitEnd,
       }, async () => {

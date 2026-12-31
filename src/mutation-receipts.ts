@@ -333,7 +333,7 @@ export function createMutationReceiptStore(
     complete(input) {
       const hash = requestHash(input.operation, input.request);
       const now = new Date().toISOString();
-      const serialized = JSON.stringify(input.result);
+      const serialized = JSON.stringify(sanitizeReceiptResult(input.result));
       if (typeof serialized !== "string") throw new Error("Mutation receipt result is not JSON-serializable.");
       if (hasOwnershipColumns && !input.executionId) {
         throw new Error("Mutation receipt finalization requires the acquired executionId ownership token.");
@@ -420,7 +420,7 @@ export function createMutationReceiptStore(
         return result.changes === 1;
       }
       const now = new Date().toISOString();
-      const serialized = JSON.stringify(input.result);
+      const serialized = JSON.stringify(sanitizeReceiptResult(input.result));
       if (typeof serialized !== "string") throw new Error("Mutation receipt result is not JSON-serializable.");
       const result = hasOwnershipColumns
         ? completeForExpectedOwnerStatement.run(
@@ -462,6 +462,53 @@ export function createMutationReceiptStore(
       };
     },
   };
+}
+
+const SECRET_VALUE_PATTERN = /^(?:korig_|ktrf_|kxch_)/;
+const SECRET_KEY_PATTERN = /(?:token|secret|credential|exchange|invitation_?token|resume_?token)/i;
+const ALLOWED_PUBLIC_META_KEYS = new Set<string>(["ui", "kontrol"]);
+
+/**
+ * Strict allowlist/redaction sanitizer for durable `mutation_receipts` payloads
+ * (Corrective Review 95884e88, Item 5):
+ * - Strips ALL secret-bearing `_meta` envelopes (`hostOriginCredential`,
+ *   `hostTransferInvitation`, `hostCredentialExchange`, etc.) by keeping ONLY
+ *   explicitly allowlisted non-secret `_meta` keys.
+ * - Recursively drops any key matching secret/token/credential/exchange patterns
+ *   and redacts any string value carrying a Kontrol origin/transfer/exchange prefix
+ *   (`korig_`, `ktrf_`, `kxch_`) so plaintext host credentials NEVER enter SQLite
+ *   receipts, replays, diagnostics, events, or UI projections.
+ */
+function sanitizeReceiptResult(value: unknown, isRoot = true): unknown {
+  if (typeof value === "string") {
+    return SECRET_VALUE_PATTERN.test(value) ? "[redacted_host_credential]" : value;
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => sanitizeReceiptResult(item, false));
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (isRoot && key === "_meta" && entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const publicMeta: Record<string, unknown> = {};
+      for (const [mKey, mVal] of Object.entries(entry as Record<string, unknown>)) {
+        if (!ALLOWED_PUBLIC_META_KEYS.has(mKey)) continue;
+        publicMeta[mKey] = sanitizeReceiptResult(mVal, false);
+      }
+      if (Object.keys(publicMeta).length > 0) {
+        out._meta = publicMeta;
+      }
+      continue;
+    }
+    if (
+      key === "hostOriginCredential"
+      || key === "hostTransferInvitation"
+      || key === "hostCredentialExchange"
+      || SECRET_KEY_PATTERN.test(key)
+    ) {
+      continue;
+    }
+    out[key] = sanitizeReceiptResult(entry, false);
+  }
+  return out;
 }
 
 export function mutationPrincipalId(principalId: string | undefined, role: string | undefined): string {
