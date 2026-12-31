@@ -43,7 +43,7 @@ without genuine host-integration evidence.
   They run the same server but ship no production service lifecycle and carry
   no production qualification evidence.
 - **Supported Node lines:** the `engines` field in `package.json` is
-  authoritative (currently `>=22.19 <23 || >=24 <25 || >=26 <27`). A release
+  authoritative (currently `>=22.22.2 <23 || >=24.15 <25 || >=26 <27`). A release
   is qualified on the Node version recorded in the candidate's
   `build-meta.json` (`nodeVersion`); running a different major line in
   production is outside the qualification.

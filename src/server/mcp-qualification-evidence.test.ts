@@ -111,6 +111,43 @@ try {
     acknowledgementRecordId: acknowledgement.recordId,
   }), /does not match/);
 
+  // Integration check: mismatched acknowledgement captureId and external SSE
+  // captureId MUST NOT be associable in the durable qualification store.
+  const mismatchedSse = firstJournal.recordCompletedSseOperation({
+    operationId: "operation-mismatched-capture",
+    qualificationCaptureId: "capture-different-sse",
+    serverBuildId: "build-durable-test",
+    serverVersion: "1.0.0+durable-test",
+    sessionIdSha256,
+    httpMethod: "POST",
+    rpcMethod: "tools/call",
+    toolName: "await_workspace_events",
+    startedAt,
+    finishedAt,
+    durationMs: 45_000,
+    isSseResponse: true,
+    httpStatus: 200,
+    responseBytes: 520,
+    heartbeatBytes: 60,
+    responseCloseClassification: "response_finished",
+    handlerStillRunning: false,
+  });
+  assert.ok(mismatchedSse);
+  assert.throws(() => firstJournal.recordQualificationAssociation({
+    serverBuildId: "build-durable-test",
+    captureId: "capture-durable-test",
+    sessionIdSha256,
+    acknowledgementRecordId: acknowledgement.recordId,
+    externalSseRecordId: mismatchedSse.recordId,
+  }), /SSE evidence does not match/);
+  assert.throws(() => firstJournal.recordQualificationAssociation({
+    serverBuildId: "build-durable-test",
+    captureId: "capture-different-sse",
+    sessionIdSha256,
+    acknowledgementRecordId: acknowledgement.recordId,
+    externalSseRecordId: mismatchedSse.recordId,
+  }), /acknowledgement does not match/);
+
   assert.equal(firstJournal.recordCompletedSseOperation({
     operationId: "not-an-sse-response",
     serverBuildId: "build-durable-test",

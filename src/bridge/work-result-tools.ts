@@ -912,21 +912,62 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         return { content: [{ type: "text" as const, text: "Forbidden: workspace does not match this connection's bound workspace." }], isError: true };
       }
       if (ctx && !(ctx.globalRecoveryCapability === true && config.principalRole === "reviewer")) {
+        const leaseStateUnavailable = () => ({
+          content: [{
+            type: "text" as const,
+            text: "workspace_lease_state_unavailable: Cannot begin direct audit because active workspace lease ownership could not be verified.",
+          }],
+          isError: true as const,
+        });
+        if (typeof config.workSessions.getActiveWorkspaceLease !== "function") {
+          return leaseStateUnavailable();
+        }
+        let activeLease: ReturnType<NonNullable<typeof config.workSessions.getActiveWorkspaceLease>>;
         try {
           const ws = config.workspaces.getWorkspace(workspaceId);
-          const activeLease = config.workSessions.getActiveWorkspaceLease?.(ws.root);
-          if (activeLease?.workSessionId) {
-            const leaseSession = config.workSessions.get(activeLease.workSessionId);
-            const callerPrincipal = livePrincipalId(config);
-            const callerOwner = liveOwnerContextId(config);
-            const foreignPrincipal = Boolean(leaseSession?.principalId && callerPrincipal && leaseSession.principalId !== callerPrincipal);
-            const foreignOwner = Boolean(leaseSession?.ownerContextId && callerOwner && leaseSession.ownerContextId !== callerOwner);
-            if (foreignPrincipal || (foreignOwner && !leaseSession?.principalId)) {
-              return { content: [{ type: "text" as const, text: "Forbidden: workspace is actively leased by another principal." }], isError: true };
-            }
-          }
+          activeLease = config.workSessions.getActiveWorkspaceLease(ws.root);
         } catch {
-          // Handled by captureMissionBaseline below.
+          return leaseStateUnavailable();
+        }
+        if (activeLease) {
+          // Explicit fail-closed policy for durable non-modify checkout fences:
+          // - `cleanup_pending` means a prior mutator has not yet been confirmed dead.
+          // - `peer_job` reserves the checkout for peer execution/result staging.
+          // Neither is an ordinary same-owner modification lease, so direct audit
+          // must wait until the reservation is cleared or reconciled.
+          if (activeLease.leaseKind === "peer_job" || activeLease.leaseKind === "cleanup_pending") {
+            return {
+              content: [{
+                type: "text" as const,
+                text: `Forbidden: workspace is reserved by an active ${activeLease.leaseKind} lease; wait for completion or recovery cleanup before beginning a direct audit.`,
+              }],
+              isError: true,
+            };
+          }
+          if (!activeLease.workSessionId) {
+            return leaseStateUnavailable();
+          }
+          let leaseSession: ReturnType<typeof config.workSessions.get>;
+          try {
+            leaseSession = config.workSessions.get(activeLease.workSessionId);
+          } catch {
+            return leaseStateUnavailable();
+          }
+          if (!leaseSession) {
+            return leaseStateUnavailable();
+          }
+          const callerPrincipal = livePrincipalId(config);
+          const callerOwner = liveOwnerContextId(config);
+          const matchesLeaseOwner = leaseSession.principalId
+            ? Boolean(callerPrincipal && callerPrincipal === leaseSession.principalId)
+            : Boolean(
+                leaseSession.ownerContextId
+                && callerOwner
+                && callerOwner === leaseSession.ownerContextId,
+              );
+          if (!matchesLeaseOwner) {
+            return { content: [{ type: "text" as const, text: "Forbidden: workspace is actively leased by another principal." }], isError: true };
+          }
         }
       }
       const taskKind = classifyWorkSessionTaskKind(task, "read_only_audit");

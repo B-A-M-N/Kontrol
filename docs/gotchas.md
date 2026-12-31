@@ -19,7 +19,7 @@ kontrol serve
 
 ## Unsupported Node Version
 
-Kontrol requires Node 22.19+, 24.x, or 26.x.
+Kontrol requires Node 22.22.2+, 24.15+, or 26.x.
 
 Check:
 

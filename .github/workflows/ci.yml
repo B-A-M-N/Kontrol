@@ -24,15 +24,15 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            node: 22.19.0
+            node: 22.22.2
           - os: ubuntu-latest
             node: 24.x
           - os: ubuntu-latest
             node: 26.x
           - os: macos-latest
-            node: 22.19.0
+            node: 22.22.2
           - os: windows-latest
-            node: 22.19.0
+            node: 22.22.2
 
     env:
       KONTROL_ALLOWED_ROOTS: ${{ github.workspace }}
@@ -101,12 +101,13 @@ jobs:
         run: node scripts/doctor-build.mjs
 
   windows-package:
-    name: Windows package qualification (Node 22.19.0)
+    name: Windows package qualification (Node 22.22.2)
     runs-on: windows-latest
     env:
       KONTROL_ALLOWED_ROOTS: ${{ github.workspace }}
       KONTROL_OAUTH_OWNER_TOKEN: ci-owner-token-that-is-long-enough
       KONTROL_PUBLIC_BASE_URL: http://127.0.0.1:7676
+      KONTROL_PACKAGE_DIAGNOSTICS_DIR: ${{ runner.temp }}/kontrol-package-diagnostics
       GIT_AUTHOR_NAME: Kontrol CI
       GIT_AUTHOR_EMAIL: kontrol-ci@example.invalid
       GIT_COMMITTER_NAME: Kontrol CI
@@ -118,7 +119,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 22.19.0
+          node-version: 22.22.2
           cache: npm
 
       - name: Install dependencies
@@ -136,6 +137,15 @@ jobs:
       - name: Test installed package
         timeout-minutes: 35
         run: npm run test:package
+
+      - name: Upload Windows package install diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-package-diagnostics
+          path: ${{ runner.temp }}/kontrol-package-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build
         timeout-minutes: 20
@@ -161,7 +171,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 22.19.0
+          node-version: 22.22.2
           cache: npm
 
       - name: Install dependencies
@@ -214,7 +224,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 22.19.0
+          node-version: 22.22.2
           cache: npm
 
       - run: npm ci

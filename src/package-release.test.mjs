@@ -4,6 +4,8 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createServer as createNetServer } from "node:net";
 import {
+  appendFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -119,7 +121,96 @@ try {
   // tarball. This catches missing runtime files and package-relative imports
   // that the checkout's node_modules symlink would otherwise hide.
   const installPrefix = join(tmp, "clean-prefix");
+  const diagnosticsDir = process.env.KONTROL_PACKAGE_DIAGNOSTICS_DIR?.trim() || undefined;
+  if (diagnosticsDir) mkdirSync(diagnosticsDir, { recursive: true });
   await runPhase("install", async () => {
+    const npmVersionCmd = resolveNpmCommand(["--version"]);
+    let npmVersion = "unknown";
+    try {
+      npmVersion = execFileSync(npmVersionCmd.command, npmVersionCmd.args, {
+        cwd: tmp,
+        encoding: "utf8",
+        timeout: 15_000,
+      }).trim();
+    } catch { /* best-effort diagnostic */ }
+    const tarballBytes = statSync(tarball).size;
+    console.log(
+      `[package-release] install env: platform=${process.platform} node=${process.version} npm=${npmVersion} tarballBytes=${tarballBytes}`,
+    );
+
+    const npmCacheDir = join(tmp, "npm-cache");
+    const monitorLogPath = diagnosticsDir ? join(diagnosticsDir, "install-monitor.log") : undefined;
+    const recordMonitor = (line) => {
+      console.log(line);
+      if (monitorLogPath) {
+        try { appendFileSync(monitorLogPath, `${line}\n`); } catch { /* best-effort */ }
+      }
+    };
+    const countDirEntries = (dirPath) => {
+      try {
+        return existsSync(dirPath) ? readdirSync(dirPath).length : 0;
+      } catch {
+        return -1;
+      }
+    };
+    const summarizeCache = (dirPath) => {
+      let files = 0;
+      let bytes = 0;
+      const walk = (current, depth) => {
+        if (depth > 4 || !existsSync(current)) return;
+        let entries;
+        try { entries = readdirSync(current, { withFileTypes: true }); } catch { return; }
+        for (const entry of entries) {
+          const full = join(current, entry.name);
+          if (entry.isDirectory()) walk(full, depth + 1);
+          else if (entry.isFile()) {
+            files += 1;
+            try { bytes += statSync(full).size; } catch { /* best-effort */ }
+          }
+        }
+      };
+      walk(dirPath, 0);
+      return { files, bytes };
+    };
+    const sampleProcesses = () => {
+      try {
+        if (process.platform === "win32") {
+          return execFileSync("powershell", [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'node|npm|cmd|pwsh|powershell|python|msbuild|cl' } | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,KernelModeTime,UserModeTime,CommandLine | Format-Table -AutoSize | Out-String -Width 240",
+          ], { encoding: "utf8", timeout: 10_000 }).trim();
+        }
+        return execFileSync("ps", ["-eo", "pid,ppid,stat,etime,rss,comm,args"], {
+          encoding: "utf8",
+          timeout: 5_000,
+        })
+          .split(/\r?\n/)
+          .filter((line) => /\b(node|npm|python|make|gcc|g\+\+|gyp)\b/i.test(line))
+          .slice(0, 25)
+          .join("\n");
+      } catch (error) {
+        return `process-sample-error: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    };
+
+    const installStartedAt = Date.now();
+    const monitorTimer = setInterval(() => {
+      const elapsedS = ((Date.now() - installStartedAt) / 1000).toFixed(1);
+      const topModules = countDirEntries(join(installPrefix, "node_modules"));
+      const kontrolNested = countDirEntries(join(installPrefix, "node_modules", "@b-a-m-n", "kontrol", "node_modules"));
+      const cacheStats = summarizeCache(npmCacheDir);
+      recordMonitor(
+        `[package-release] install heartbeat t=${elapsedS}s cleanPrefixNodeModules=${topModules} kontrolBundledNodeModules=${kontrolNested} npmCacheFiles=${cacheStats.files} npmCacheBytes=${cacheStats.bytes}`,
+      );
+      const procSnapshot = sampleProcesses();
+      if (procSnapshot) {
+        recordMonitor(`[package-release] install process snapshot t=${elapsedS}s:\n${formatRedactedOutputTail(procSnapshot, { maxChars: 4_000 })}`);
+      }
+    }, 30_000);
+    if (monitorTimer.unref) monitorTimer.unref();
+
     const npmCmd = resolveNpmCommand([
       "install",
       "--prefix",
@@ -127,6 +218,8 @@ try {
       "--prefer-offline",
       "--no-audit",
       "--no-fund",
+      "--loglevel=verbose",
+      "--foreground-scripts",
       tarball,
     ]);
     try {
@@ -138,8 +231,9 @@ try {
         cwd: tmp,
         env: testHarnessEnvironment(process.env, { extraKeys: ["npm_execpath"], overrides: {
           npm_config_update_notifier: "false",
-          npm_config_cache: join(tmp, "npm-cache"),
+          npm_config_cache: npmCacheDir,
         } }),
+        ...(diagnosticsDir ? { logDir: diagnosticsDir } : {}),
         deadlineMs: 10 * 60_000,
       });
       if (receipt.status !== "PASSED") {
@@ -150,7 +244,7 @@ try {
         );
       }
     } catch (error) {
-      const logsDirectory = join(tmp, "npm-cache", "_logs");
+      const logsDirectory = join(npmCacheDir, "_logs");
       try {
         if (existsSync(logsDirectory)) {
           const latestLog = readdirSync(logsDirectory, { withFileTypes: true })
@@ -169,6 +263,18 @@ try {
         );
       }
       throw error;
+    } finally {
+      clearInterval(monitorTimer);
+      if (diagnosticsDir) {
+        const logsDirectory = join(npmCacheDir, "_logs");
+        try {
+          if (existsSync(logsDirectory)) {
+            const targetLogsDir = join(diagnosticsDir, "npm-logs");
+            mkdirSync(targetLogsDir, { recursive: true });
+            cpSync(logsDirectory, targetLogsDir, { recursive: true });
+          }
+        } catch { /* best-effort artifact preservation */ }
+      }
     }
   });
   const installedPkg = join(installPrefix, "node_modules", "@b-a-m-n", "kontrol");

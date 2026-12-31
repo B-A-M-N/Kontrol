@@ -149,6 +149,13 @@ export function evaluateToolCatalogAcknowledgement(input: {
   requiredProfiles?: readonly WorkflowProfileId[];
   connectionGeneration?: string;
   mcpSessionId?: string;
+  /**
+   * Optional expected capture ID for offline qualification verifiers and tests.
+   * At runtime, `captureId` is caller-provided qualification-evidence correlation
+   * metadata (NEVER an authorization credential); correlation across catalog
+   * acknowledgement, SSE stream, and external observation records is enforced by
+   * `McpQualificationEvidenceJournal.recordQualificationAssociation()`.
+   */
   expectedCaptureId?: string;
   confirmedAt?: string;
 }): {
@@ -521,7 +528,7 @@ export const ToolCatalogAcceptedNotificationSchema = z.object({
       .max(256)
       .regex(/^[A-Za-z0-9._:-]+$/)
       .optional()
-      .describe("Optional qualification-evidence capture correlation ID bound to the confirmed catalog and persisted by the qualification evidence store."),
+      .describe("Optional caller-provided qualification-evidence correlation ID (not an authorization boundary); persisted by the qualification evidence store and matched across acknowledgement, SSE, and observation records during association."),
     hostCatalogSha256: z.string().regex(/^[a-f0-9]{64}$/),
     hostToolCount: z.number().int().nonnegative(),
   }),

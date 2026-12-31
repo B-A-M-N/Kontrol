@@ -5,7 +5,7 @@
   "type": "module",
   "main": "dist/server.js",
   "engines": {
-    "node": ">=22.19 <23 || >=24 <25 || >=26 <27"
+    "node": ">=22.22.2 <23 || >=24.15 <25 || >=26 <27"
   },
   "bin": {
     "kontrol": "bin/kontrol.mjs"
@@ -183,6 +183,9 @@
     "vite-plugin-singlefile": "^2.3.3"
   },
   "overrides": {
+    "@earendil-works/pi-coding-agent": {
+      "minimatch": "11.0.25"
+    },
     "body-parser": "2.4.0",
     "express": {
       "qs": "6.17.1"

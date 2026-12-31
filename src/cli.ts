@@ -54,7 +54,7 @@ import { runReviewerCli } from "./cli/reviewer-cli.js";
 
 type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "reviewer" | "approvals" | "message" | "worker" | "agent" | "ingress" | "webui" | "qualify" | "tunnel" | "auth" | "help" | "version";
 const require = createRequire(import.meta.url);
-const SUPPORTED_NODE_RANGE = ">=22.19 <23 || >=24 <25 || >=26 <27";
+const SUPPORTED_NODE_RANGE = ">=22.22.2 <23 || >=24.15 <25 || >=26 <27";
 
 async function main(argv: string[]): Promise<void> {
   assertSupportedNode();

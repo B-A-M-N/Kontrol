@@ -852,7 +852,9 @@ try {
     assert.equal(staleCov.isError, true, "ADV-03: worker with released lease must fail closed on update_audit_coverage");
 
     // ADV-06: begin_direct_audit rejects a workspace actively leased by a foreign principal,
+    // fails closed on lease uncertainty/missing owner/missing principal/recovery fences,
     // and stateless callers (mcpSessionId omitted) do not share DEFAULT_WORKSPACE_SESSION_ID.
+    const otherCanonicalRoot = workspaces.getWorkspace(otherWorkspaceId).root;
     const foreignLeaseSession = workSessions.create({
       workspaceSessionId: otherWorkspaceId,
       submittedBy: "other-owner",
@@ -861,18 +863,160 @@ try {
       completionPolicy: "reviewer_approval_required",
     });
     const otherLease = workSessions.acquireWorkspaceLease({
-      canonicalRoot: otherWsRoot,
+      canonicalRoot: otherCanonicalRoot,
       workspaceSessionId: otherWorkspaceId,
       workSessionId: foreignLeaseSession.id,
       ttlMs: 60_000,
     });
     assert.equal(otherLease.acquired, true);
+    assert.equal(
+      workSessions.getActiveWorkspaceLease(otherCanonicalRoot)?.workSessionId,
+      foreignLeaseSession.id,
+      "ADV-06: fixture must seed the lease under the registered canonical root",
+    );
+    const sessionsBeforeLeaseChecks = (db.sqlite.prepare("select count(*) as c from work_sessions").get() as { c: number }).c;
+
+    // 1. Active lease owned by another principal -> Deny
     const foreignLeaseAudit = await scopedReviewer.client.callTool({
       name: "begin_direct_audit",
       arguments: { workspaceId: otherWorkspaceId, task: "Audit leased by someone else" },
     });
     assert.equal(foreignLeaseAudit.isError, true, "ADV-06: begin_direct_audit must reject workspace leased by another principal");
+
+    // 2. Explicit authorized global recovery preserves existing exception -> Allow
+    const globalRecoveryLeaseActor = await createProductionActor("adv06-global-recovery", {
+      authenticatedRole: "reviewer",
+      authSource: "tunnel_reviewer",
+      authenticatedPrincipalId: "global-recovery-reviewer",
+      mcpSessionId: "mcp-adv06-global-recovery",
+      globalRecoveryCapability: true,
+    });
+    actors.push(globalRecoveryLeaseActor);
+    const globalRecoveryLeaseAudit = await globalRecoveryLeaseActor.client.callTool({
+      name: "begin_direct_audit",
+      arguments: { workspaceId: otherWorkspaceId, task: "Global recovery audit on leased workspace", requiredComponents: ["other.ts"] },
+    });
+    assert.notEqual(globalRecoveryLeaseAudit.isError, true,
+      "ADV-06: explicit globalRecoveryCapability reviewer preserves exception on active lease");
     workSessions.releaseWorkspaceLeaseForSession(foreignLeaseSession.id, otherLease.lease!.leaseNonce);
+
+    // 3. Active lease owned by same durable principal -> Allow
+    const sameOwnerLeaseSession = workSessions.create({
+      workspaceSessionId: otherWorkspaceId,
+      submittedBy: "native-reviewer-1",
+      principalId: "native-reviewer-1",
+      ownerContextId: "v2:principal:native-reviewer-1",
+      completionPolicy: "reviewer_approval_required",
+    });
+    const sameOwnerLease = workSessions.acquireWorkspaceLease({
+      canonicalRoot: otherCanonicalRoot,
+      workspaceSessionId: otherWorkspaceId,
+      workSessionId: sameOwnerLeaseSession.id,
+      ttlMs: 60_000,
+    });
+    assert.equal(sameOwnerLease.acquired, true);
+    const sameOwnerAudit = await scopedReviewer.client.callTool({
+      name: "begin_direct_audit",
+      arguments: { workspaceId: otherWorkspaceId, task: "Same durable principal audit", requiredComponents: ["other.ts"] },
+    });
+    assert.notEqual(sameOwnerAudit.isError, true,
+      `ADV-06: active lease owned by same durable principal must be allowed: ${JSON.stringify(sameOwnerAudit)}`);
+
+    // 4. Lease has durable principal, but caller principal is missing (even with matching ownerContextId) -> Deny
+    const missingPrincipalReviewer = await createProductionActor("adv06-missing-principal", {
+      authenticatedRole: "reviewer",
+      authSource: "oauth",
+      trustedOwnerContextId: "v2:principal:native-reviewer-1",
+      mcpSessionId: "mcp-adv06-missing-principal",
+    });
+    actors.push(missingPrincipalReviewer);
+    const missingPrincipalAudit = await missingPrincipalReviewer.client.callTool({
+      name: "begin_direct_audit",
+      arguments: { workspaceId: otherWorkspaceId, task: "Missing caller principal against principal-bound lease" },
+    });
+    assert.equal(missingPrincipalAudit.isError, true,
+      "ADV-06: lease with durable principal must deny caller whose principal is unavailable");
+
+    // 5. Active lease exists, but owning work session cannot be loaded -> Deny (workspace_lease_state_unavailable)
+    const origGetSession = workSessions.get.bind(workSessions);
+    workSessions.get = (id: string) => (id === sameOwnerLeaseSession.id ? undefined : origGetSession(id));
+    try {
+      const missingLeaseSessionAudit = await scopedReviewer.client.callTool({
+        name: "begin_direct_audit",
+        arguments: { workspaceId: otherWorkspaceId, task: "Missing lease owning session" },
+      });
+      assert.equal(missingLeaseSessionAudit.isError, true,
+        "ADV-06: active lease with missing owning session must fail closed");
+      assert.match(JSON.stringify(missingLeaseSessionAudit.content), /workspace_lease_state_unavailable/);
+    } finally {
+      workSessions.get = origGetSession;
+    }
+
+    // 6. Lease lookup throws -> Deny (workspace_lease_state_unavailable, no internal error leaked)
+    const origGetActiveLease = workSessions.getActiveWorkspaceLease.bind(workSessions);
+    workSessions.getActiveWorkspaceLease = () => {
+      throw new Error("INTERNAL_SQLITE_SECRET_ERROR_DO_NOT_LEAK");
+    };
+    try {
+      const throwingLeaseAudit = await scopedReviewer.client.callTool({
+        name: "begin_direct_audit",
+        arguments: { workspaceId: otherWorkspaceId, task: "Lease lookup throws" },
+      });
+      assert.equal(throwingLeaseAudit.isError, true,
+        "ADV-06: throwing lease lookup must fail closed");
+      assert.match(JSON.stringify(throwingLeaseAudit.content), /workspace_lease_state_unavailable/);
+      assert.doesNotMatch(JSON.stringify(throwingLeaseAudit.content), /INTERNAL_SQLITE_SECRET_ERROR_DO_NOT_LEAK/);
+    } finally {
+      workSessions.getActiveWorkspaceLease = origGetActiveLease;
+    }
+
+    // 7. Lease lookup method unavailable -> Deny (workspace_lease_state_unavailable)
+    const savedLeaseMethod = workSessions.getActiveWorkspaceLease;
+    (workSessions as unknown as { getActiveWorkspaceLease?: unknown }).getActiveWorkspaceLease = undefined;
+    try {
+      const missingMethodAudit = await scopedReviewer.client.callTool({
+        name: "begin_direct_audit",
+        arguments: { workspaceId: otherWorkspaceId, task: "Lease lookup method unavailable" },
+      });
+      assert.equal(missingMethodAudit.isError, true,
+        "ADV-06: unavailable getActiveWorkspaceLease method must fail closed");
+      assert.match(JSON.stringify(missingMethodAudit.content), /workspace_lease_state_unavailable/);
+    } finally {
+      workSessions.getActiveWorkspaceLease = savedLeaseMethod;
+    }
+    workSessions.releaseWorkspaceLeaseForSession(sameOwnerLeaseSession.id, sameOwnerLease.lease!.leaseNonce);
+
+    // 8. Explicit fail-closed policy for peer_job and cleanup_pending leases (even when workSessionId shares principal)
+    for (const fenceKind of ["peer_job", "cleanup_pending"] as const) {
+      const fenceLease = workSessions.acquireWorkspaceLease({
+        canonicalRoot: otherCanonicalRoot,
+        workspaceSessionId: otherWorkspaceId,
+        workSessionId: sameOwnerLeaseSession.id,
+        ownerInstanceId: `test-fence:${fenceKind}`,
+        leaseKind: fenceKind === "peer_job" ? "peer_job" : "modify",
+        ttlMs: 60_000,
+      });
+      assert.equal(fenceLease.acquired, true, `must acquire ${fenceKind} fence for regression test`);
+      if (fenceKind === "cleanup_pending") {
+        db.sqlite.prepare("update workspace_leases set lease_kind = 'cleanup_pending' where canonical_root = ?").run(otherCanonicalRoot);
+      }
+      assert.equal(workSessions.getActiveWorkspaceLease(otherCanonicalRoot)?.leaseKind, fenceKind);
+      try {
+        const fencedAudit = await scopedReviewer.client.callTool({
+          name: "begin_direct_audit",
+          arguments: { workspaceId: otherWorkspaceId, task: `Audit blocked by ${fenceKind} fence` },
+        });
+        assert.equal(fencedAudit.isError, true,
+          `ADV-06: begin_direct_audit must reject checkout reserved by ${fenceKind} lease`);
+        assert.match(JSON.stringify(fencedAudit.content), new RegExp(fenceKind));
+      } finally {
+        db.sqlite.prepare("delete from workspace_leases where canonical_root = ?").run(otherCanonicalRoot);
+      }
+    }
+    // Verify none of the denied lease checks created spurious sessions beyond the 2 allowed positive controls + 1 seeded sameOwnerLeaseSession
+    const sessionsAfterLeaseChecks = (db.sqlite.prepare("select count(*) as c from work_sessions").get() as { c: number }).c;
+    assert.equal(sessionsAfterLeaseChecks, sessionsBeforeLeaseChecks + 3,
+      "ADV-06: denied lease checks must create zero work sessions");
 
     const statelessA = await createProductionActor("stateless-a", {
       authenticatedRole: "reviewer",

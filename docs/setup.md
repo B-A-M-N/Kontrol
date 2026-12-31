@@ -5,7 +5,7 @@ projects through Kontrol.
 
 ## Requirements
 
-- Node 22.19+, 24.x, or 26.x
+- Node 22.22.2+, 24.15+, or 26.x
 - npm
 - Git
 - Bash, including Git Bash or WSL on Windows
