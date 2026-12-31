@@ -113,7 +113,7 @@ assert.deepEqual(evaluateToolCatalogAcknowledgement({
   },
   authoritativeServerVersion: "1.0.0+uncached",
   clientSupportsExtension: true,
-}), { status: "accepted" }, "an exact acknowledgement succeeds when tools/list was served uncached");
+}), { status: "accepted", acknowledgementCoverage: "full_confirmed", partialQualified: false }, "an exact acknowledgement succeeds when tools/list was served uncached");
 assert.equal(evaluateToolCatalogAcknowledgement({
   expected: uncachedFingerprint,
   received: {
