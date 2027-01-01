@@ -1,10 +1,15 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import * as schema from "./schema.js";
 import { LATEST_SCHEMA_VERSION, assertDatabaseSchemaContract, migrateDatabase } from "./migrations.js";
-import { captureMigrationBackup, markMigrationCompleted, markMigrationFailed } from "./deployment-backup.js";
+import {
+  captureMigrationBackup,
+  createConsistentSqliteBackup,
+  markMigrationCompleted,
+  markMigrationFailed,
+} from "./deployment-backup.js";
 import type { DeploymentContext } from "../runtime-context.js";
 import { claimStateDirectory, type StateOwnershipContext } from "../state-directory.js";
 
@@ -122,10 +127,10 @@ export function openDatabase(stateDir: string, deploymentContext: OpenDatabaseOp
 }
 
 /**
- * Keep a recoverable copy before applying a schema upgrade. SQLite is opened in
- * WAL mode, so checkpoint first and copy only the main database file while no
- * application managers have been created yet. The versioned name prevents a
- * later upgrade from overwriting the copy needed to diagnose an earlier one.
+ * Keep a recoverable copy before applying a schema upgrade. SQLite runs in
+ * WAL mode, so we materialize a transactionally consistent standalone snapshot
+ * via VACUUM INTO (capturing all committed WAL frames even if another reader
+ * is attached) rather than copying the main file alone.
  */
 function backupBeforeMigration(
   sqlite: SqliteDatabase,
@@ -153,11 +158,10 @@ function backupBeforeMigration(
     return;
   }
 
-  const backupPath = `${path}.pre-migration-v${Math.max(0, Math.trunc(currentVersion))}-to-v${LATEST_SCHEMA_VERSION}.bak`;
+  const normalizedVersion = Math.max(0, Math.trunc(currentVersion));
+  const backupPath = `${path}.pre-migration-v${normalizedVersion}-to-v${LATEST_SCHEMA_VERSION}.bak`;
   if (!existsSync(backupPath)) {
-    sqlite.pragma("wal_checkpoint(TRUNCATE)");
-    copyFileSync(path, backupPath);
-    chmodSync(backupPath, 0o600);
+    createConsistentSqliteBackup(sqlite, backupPath, normalizedVersion);
   }
   captureMigrationBackup(sqlite, path, stateDir, deploymentId, candidateSchemaVersion);
 }

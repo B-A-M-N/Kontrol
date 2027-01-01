@@ -6,7 +6,9 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { databasePath, openDatabase } from "./client.js";
 import {
+  assertWalCheckpointComplete,
   captureMigrationBackup,
+  createConsistentSqliteBackup,
   inspectDatabaseDeployment,
   readDeploymentMigrationRecord,
   restoreDeploymentDatabaseBackup,
@@ -218,4 +220,116 @@ try {
 } finally {
   rmSync(window, { recursive: true, force: true });
 }
+
+// Concurrent WAL reader regression (release-review backup safety finding):
+// A second connection holds an open read transaction started BEFORE the latest
+// commit, which blocks SQLite wal_checkpoint(TRUNCATE) (busy=1, checkpointed<log).
+// 1. assertWalCheckpointComplete() MUST fail closed on the blocked checkpoint.
+// 2. captureMigrationBackup() MUST still produce a consistent standalone backup
+//    containing the latest committed WAL record (not merely passing quick_check),
+//    and rollback restoration MUST recover that latest committed record.
+// 3. Capturing from inside an active transaction MUST fail closed without leaving
+//    a partial backup behind.
+const walRace = mkdtempSync(join(tmpdir(), "kontrol-db-wal-reader-"));
+try {
+  const dbPath = createPreMigrationDatabase(walRace, LATEST_SCHEMA_VERSION - 1);
+  const writer = new Database(dbPath);
+  writer.pragma("journal_mode = WAL");
+  writer.pragma("busy_timeout = 500");
+
+  // Second connection starts a read transaction BEFORE the latest commit.
+  const reader = new Database(dbPath, { readonly: true, fileMustExist: true });
+  reader.prepare("begin").run();
+  const seenBefore = reader.prepare("select id from workspace_sessions order by id").all() as Array<{ id: string }>;
+  assert.deepEqual(seenBefore.map((r) => r.id), ["actual-a-workspace"]);
+
+  // Writer commits a new record into the WAL while reader pins an older frame.
+  writer.prepare(
+    "insert into workspace_sessions (id, root, status, created_at, last_used_at) values (?, ?, 'active', ?, ?)",
+  ).run("latest-wal-committed-workspace", "/tmp/latest-wal-committed-workspace", "2026-12-31T23:59:59.000Z", "2026-12-31T23:59:59.000Z");
+
+  // Prove the checkpoint really is blocked by the concurrent reader and fails closed.
+  assert.throws(
+    () => assertWalCheckpointComplete(writer),
+    /WAL checkpoint incomplete/,
+    "assertWalCheckpointComplete must fail closed when a concurrent reader blocks WAL truncation",
+  );
+
+  // Prove captureMigrationBackup still produces a consistent standalone snapshot
+  // containing the latest WAL-only committed record (no silent WAL loss!).
+  const walDeploymentId = brandDeploymentId("wal-reader-deployment");
+  const captured = captureMigrationBackup(writer, dbPath, walRace, walDeploymentId, LATEST_SCHEMA_VERSION);
+  assert.ok(captured?.backupPath && existsSync(captured.backupPath), "backup file must be created atomically");
+
+  // Inspect the standalone backup directly (no -wal/-shm sidecars) and verify
+  // BOTH quick_check AND the latest committed WAL record exist!
+  const backupInspect = new Database(captured.backupPath, { readonly: true, fileMustExist: true });
+  try {
+    const qc = backupInspect.prepare("pragma quick_check").get() as { quick_check?: string };
+    assert.equal(qc.quick_check, "ok");
+    const backupRow = backupInspect.prepare("select root from workspace_sessions where id = ?")
+      .get("latest-wal-committed-workspace") as { root?: string } | undefined;
+    assert.equal(
+      backupRow?.root,
+      "/tmp/latest-wal-committed-workspace",
+      "backup MUST contain latest WAL-committed record even while concurrent reader blocks wal_checkpoint(TRUNCATE)",
+    );
+  } finally {
+    backupInspect.close();
+  }
+
+  // Release the reader, prove assertWalCheckpointComplete now succeeds, advance
+  // the schema to LATEST_SCHEMA_VERSION with a candidate-only mutation, then
+  // restore and verify the latest pre-migration WAL record survives rollback!
+  reader.prepare("rollback").run();
+  reader.close();
+  const cpOk = assertWalCheckpointComplete(writer);
+  assert.equal(cpOk.busy, 0);
+
+  // Also verify fail-closed when called inside an active transaction.
+  const txTarget = join(walRace, "in-tx-should-not-exist.bak");
+  writer.prepare("begin immediate").run();
+  try {
+    assert.throws(
+      () => createConsistentSqliteBackup(writer, txTarget, LATEST_SCHEMA_VERSION - 1),
+      /transaction is active/i,
+    );
+    assert.equal(existsSync(txTarget), false, "failed snapshot must not publish partial backup file");
+  } finally {
+    writer.prepare("rollback").run();
+  }
+
+  // Simulate post-backup candidate migration, then rollback and verify recovery.
+  const { migrateDatabase } = await import("./migrations.js");
+  migrateDatabase(writer);
+  writer.prepare("delete from workspace_sessions where id = ?").run("latest-wal-committed-workspace");
+  writer.close();
+
+  const restored = restoreDeploymentDatabaseBackup({
+    stateDir: walRace,
+    deploymentId: walDeploymentId,
+    maxReadableSchemaVersion: LATEST_SCHEMA_VERSION - 1,
+    expectedOriginalSchemaVersion: LATEST_SCHEMA_VERSION - 1,
+  });
+  assert.equal(restored.restored, true);
+  assert.ok(restored.failedDatabasePath && existsSync(restored.failedDatabasePath));
+
+  const recovered = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const recoveredVersion = (recovered.prepare("select max(version) as version from kontrol_schema_migrations").get() as { version: number }).version;
+    assert.equal(recoveredVersion, LATEST_SCHEMA_VERSION - 1);
+    const recoveredRow = recovered.prepare("select root from workspace_sessions where id = ?")
+      .get("latest-wal-committed-workspace") as { root?: string } | undefined;
+    assert.equal(
+      recoveredRow?.root,
+      "/tmp/latest-wal-committed-workspace",
+      "rollback MUST restore latest committed WAL record that existed before migration",
+    );
+  } finally {
+    recovered.close();
+  }
+} finally {
+  rmSync(walRace, { recursive: true, force: true });
+}
+console.log("deployment-backup: concurrent WAL reader snapshot & rollback preservation passed");
 console.log("deployment-backup.test.ts: all assertions passed");

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -97,6 +98,72 @@ export function inspectDatabaseDeployment(
   }
 }
 
+export interface WalCheckpointResult {
+  busy: number;
+  log: number;
+  checkpointed: number;
+}
+
+/**
+ * Run a TRUNCATE WAL checkpoint and fail closed if SQLite reports that any
+ * WAL frames could not be transferred (e.g., because a concurrent reader holds
+ * an older snapshot). Non-WAL databases report log=-1, checkpointed=-1, busy=0.
+ */
+export function assertWalCheckpointComplete(sqlite: Database.Database): WalCheckpointResult {
+  const rows = sqlite.pragma("wal_checkpoint(TRUNCATE)") as Array<{
+    busy?: number;
+    log?: number;
+    checkpointed?: number;
+  }>;
+  const row = Array.isArray(rows) ? rows[0] : undefined;
+  const busy = Number(row?.busy ?? 1);
+  const log = Number(row?.log ?? -1);
+  const checkpointed = Number(row?.checkpointed ?? -1);
+  const nonWal = busy === 0 && log === -1 && checkpointed === -1;
+  const walComplete = busy === 0 && Number.isInteger(log) && log >= 0 && checkpointed === log;
+  if (!nonWal && !walComplete) {
+    throw new Error(
+      `SQLite WAL checkpoint incomplete (busy=${busy}, log=${log}, checkpointed=${checkpointed}); refusing to trust raw database file copy while WAL frames remain uncheckpointed`,
+    );
+  }
+  return { busy, log, checkpointed };
+}
+
+/**
+ * Produce a standalone, transactionally consistent SQLite backup file using
+ * SQLite's synchronous VACUUM INTO snapshot engine. Unlike raw file copies
+ * paired with unchecked wal_checkpoint(), this captures every committed WAL
+ * frame atomically even if another connection holds a read transaction, and
+ * verifies schema + quick_check before atomically publishing the backup file.
+ */
+export function createConsistentSqliteBackup(
+  sqlite: Database.Database,
+  destinationPath: string,
+  expectedSchemaVersion: number,
+): void {
+  if (sqlite.inTransaction) {
+    throw new Error("cannot capture consistent SQLite backup while a transaction is active on the source connection");
+  }
+  mkdirSync(dirname(destinationPath), { recursive: true, mode: 0o700 });
+  const tempPath = `${destinationPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  try {
+    sqlite.prepare("VACUUM INTO ?").run(tempPath);
+    chmodSync(tempPath, 0o600);
+    // Verify the materialized snapshot before publishing (and close the
+    // read-only handle before renameSync so Windows never hits EBUSY).
+    verifyBackup(tempPath, expectedSchemaVersion, Number.MAX_SAFE_INTEGER);
+    renameSync(tempPath, destinationPath);
+    chmodSync(destinationPath, 0o600);
+  } catch (error) {
+    try {
+      if (existsSync(tempPath)) rmSync(tempPath, { force: true });
+    } catch {
+      // Best-effort cleanup of failed temporary snapshot.
+    }
+    throw error;
+  }
+}
+
 /**
  * Capture the exact pre-migration database for one deployment transaction.
  * The generic versioned backup remains for operator diagnostics, while the
@@ -119,7 +186,6 @@ export function captureMigrationBackup(
   const shouldBackup = existsSync(databasePath) && candidateSchemaVersion > originalSchemaVersion;
   let backupPath: string | undefined;
   if (shouldBackup) {
-    sqlite.pragma("wal_checkpoint(TRUNCATE)");
     const backupDirectory = deploymentBackupDirectory(stateDir, deploymentId);
     mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
     backupPath = join(
@@ -127,8 +193,7 @@ export function captureMigrationBackup(
       `kontrol.sqlite.pre-migration-v${originalSchemaVersion}-to-v${candidateSchemaVersion}.bak`,
     );
     if (!existsSync(backupPath)) {
-      copyFileSync(databasePath, backupPath);
-      chmodSync(backupPath, 0o600);
+      createConsistentSqliteBackup(sqlite, backupPath, originalSchemaVersion);
     }
   }
 
