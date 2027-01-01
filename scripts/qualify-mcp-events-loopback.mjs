@@ -496,7 +496,7 @@ async function main() {
     const reviewWorkflow = createReviewWorkflowService({
       db,
       workSessions,
-      continuations,
+      continuationManager: continuations,
       reviewRoutes,
       agentRegistry,
       reviewCheckpoints: checkpoints,
@@ -790,7 +790,6 @@ async function main() {
       claimOwner: workerAgentId,
       targetRunId: workerRunId,
     });
-    continuations.markCompleted(cont.id);
 
     // Worker independently modifies workspace in response to consumed feedback
     writeFileSync(join(repoDir, "feature.ts"), "export const version = 2;\n", "utf8");
@@ -804,6 +803,14 @@ async function main() {
       changedFiles: snap2.files,
       checkpointCoverage: snap2.coverage,
       message: "Round 2: bumped version to 2 per reviewer feedback",
+      continuationBinding: {
+        continuationId: cont.id,
+        workSessionId: workSession.id,
+        feedbackId: cont.reviewId,
+        reviewEpoch: cont.reviewEpoch,
+        producerRunId: workerRunId,
+        producerAttemptNumber: 1,
+      },
       producer: {
         runId: workerRunId,
         attemptNumber: 1,

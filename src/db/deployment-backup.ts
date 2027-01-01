@@ -145,7 +145,9 @@ export function createConsistentSqliteBackup(
     throw new Error("cannot capture consistent SQLite backup while a transaction is active on the source connection");
   }
   mkdirSync(dirname(destinationPath), { recursive: true, mode: 0o700 });
-  const tempPath = `${destinationPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  // Keep temporary filename short inside the destination directory so SQLite's
+  // Windows VFS never crosses MAX_PATH (259 chars) on long deployment IDs.
+  const tempPath = join(dirname(destinationPath), `.bak-${randomBytes(4).toString("hex")}.tmp`);
   try {
     sqlite.prepare("VACUUM INTO ?").run(tempPath);
     chmodSync(tempPath, 0o600);
