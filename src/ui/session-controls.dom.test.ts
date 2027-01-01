@@ -357,9 +357,18 @@ try {
 
   // ── MCP origin review UI fed from a REAL get_work_session_snapshot response (Corrective Review 95884e88 Item 1) ──
   {
-    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
+    const rawTmpRoot = mkdtempSync(join(tmpdir(), "kontrol-dom-real-snap-"));
+    const tmpRoot = typeof realpathSync.native === "function" ? realpathSync.native(rawTmpRoot) : realpathSync(rawTmpRoot);
+    const prevAppHtmlPath = process.env.KONTROL_WORKSPACE_APP_HTML_PATH;
+    const placeholderHtmlPath = join(tmpRoot, "workspace-app.html");
+    writeFileSync(placeholderHtmlPath, "<!doctype html><html><body></body></html>\n", "utf8");
+    if (!process.env.KONTROL_WORKSPACE_APP_HTML_PATH) {
+      process.env.KONTROL_WORKSPACE_APP_HTML_PATH = placeholderHtmlPath;
+    }
+
     const { Client, InMemoryTransport } = await import("@modelcontextprotocol/client");
     const { openDatabase } = await import("../db/client.js");
     const { loadConfig } = await import("../config.js");
@@ -381,11 +390,10 @@ try {
     const { setHydrationHost } = await import("./data/hydration-host.js");
     const { hydrateWorkSessionSnapshot } = await import("./data/workspace-sync.js");
 
-    const tmpRoot = mkdtempSync(join(tmpdir(), "kontrol-dom-real-snap-"));
     const wsDir = join(tmpRoot, "ws");
     const stateDir = join(tmpRoot, "state");
-    (await import("node:fs")).mkdirSync(wsDir, { recursive: true });
-    (await import("node:fs")).mkdirSync(stateDir, { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(wsDir, "app.ts"), "export const x = 1;\n", "utf8");
 
     const db = openDatabase(stateDir);
@@ -623,6 +631,8 @@ try {
     } finally {
       await Promise.all([clientA.close(), clientB.close(), reviewer.close(), deliveryScoped.close()]);
       db.close();
+      if (prevAppHtmlPath === undefined) delete process.env.KONTROL_WORKSPACE_APP_HTML_PATH;
+      else process.env.KONTROL_WORKSPACE_APP_HTML_PATH = prevAppHtmlPath;
       rmSync(tmpRoot, { recursive: true, force: true });
       // Restore fake host for clean shutdown
       setServerToolHost({ getApp: () => fakeApp as never, reconnect: async () => undefined });
