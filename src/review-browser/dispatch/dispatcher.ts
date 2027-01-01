@@ -92,6 +92,18 @@ export function createReviewerTurnDispatcher(input: ReviewerTurnDispatcherInput)
   async function handle(event: DispatchOutboxEvent): Promise<void> {
     const eventClaim = claimOf(event);
     const messageId = typeof event.payload.messageId === "string" ? event.payload.messageId : event.aggregateId;
+    const payloadWorkSessionId = typeof event.payload.workSessionId === "string"
+      ? event.payload.workSessionId
+      : typeof event.payload.sessionId === "string"
+        ? event.payload.sessionId
+        : undefined;
+    if (payloadWorkSessionId && input.checkAdmissionEligibility) {
+      const admElig = input.checkAdmissionEligibility(payloadWorkSessionId);
+      if (!admElig.allowed) {
+        input.outbox.markSuspended(eventClaim, `admission_quarantined:${admElig.reason}: ${admElig.detail}`);
+        return;
+      }
+    }
     const profileId = typeof event.payload.profileId === "string" ? event.payload.profileId : undefined;
     let turnClaim: ReviewerJobClaim | undefined;
     let turnState: ActiveTurnState | undefined;
@@ -175,6 +187,17 @@ export function createReviewerTurnDispatcher(input: ReviewerTurnDispatcherInput)
           markCompleted(eventClaim, event.id);
           return;
         }
+        if (input.checkAdmissionEligibility) {
+          const admElig = input.checkAdmissionEligibility(turnClaim.workSessionId);
+          if (!admElig.allowed) {
+            input.jobs.transition({
+              attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
+              browserGeneration: profile.generation, nextStatus: "blocked_browser", errorCode: `admission_quarantined:${admElig.reason}`,
+            });
+            input.outbox.markSuspended(eventClaim, `admission_quarantined:${admElig.reason}: ${admElig.detail}`);
+            return;
+          }
+        }
         if (isToolSurfaceIncompatible(turnClaim.protocol, turnClaim.workSessionId)) {
           input.jobs.transition({
             attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
@@ -190,6 +213,17 @@ export function createReviewerTurnDispatcher(input: ReviewerTurnDispatcherInput)
         if (!turnClaim) {
           markCompleted(eventClaim, event.id);
           return;
+        }
+        if (input.checkAdmissionEligibility) {
+          const admElig = input.checkAdmissionEligibility(turnClaim.workSessionId);
+          if (!admElig.allowed) {
+            input.jobs.transition({
+              attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
+              browserGeneration: profile.generation, nextStatus: "blocked_browser", errorCode: `admission_quarantined:${admElig.reason}`,
+            });
+            input.outbox.markSuspended(eventClaim, `admission_quarantined:${admElig.reason}: ${admElig.detail}`);
+            return;
+          }
         }
         if (isToolSurfaceIncompatible(turnClaim.protocol, turnClaim.workSessionId)) {
           input.jobs.transition({

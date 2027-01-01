@@ -38,6 +38,7 @@ import {
   compensateAdmissionReservation,
   computeAdmissionRequestDigest,
   createAdmissionReservationStore,
+  evaluateAdmissionExecutionEligibility,
   finalizeAdmission,
   normalizePlannedAdmissionRouteContract,
   withAdmissionLease,
@@ -492,14 +493,14 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                 routeEpoch: materialized.routeEpoch,
                 reviewThreadId: materialized.reviewThreadId,
               });
-              if (resStore && committed.reservationId && currentRevision !== undefined) {
+              if (resStore && committed.reservationId && currentRevision !== undefined && currentLeaseToken) {
                 // K166-10: Persist `route_created` at the route creation boundary, then
                 // advance to `activated` once the route is active and ready for finalization.
                 const rc = resStore.transitionReservation({
                   id: committed.reservationId,
                   expectedStage: "reserved",
                   expectedRevision: currentRevision,
-                  ...(currentLeaseToken ? { expectedLeaseToken: currentLeaseToken } : {}),
+                  expectedLeaseToken: currentLeaseToken,
                   nextStage: "route_created",
                   updates: {
                     routeId: materialized.routeId,
@@ -516,7 +517,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                   id: committed.reservationId,
                   expectedStage: "route_created",
                   expectedRevision: currentRevision,
-                  ...(currentLeaseToken ? { expectedLeaseToken: currentLeaseToken } : {}),
+                  expectedLeaseToken: currentLeaseToken,
                   nextStage: "activated",
                   updates: {
                     routeId: materialized.routeId,
@@ -530,8 +531,8 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                 currentRevision = act.reservation.revision;
               }
               assertOwnership();
-              if (config.db && committed.reservationId) {
-                // K166-04: Share the single authoritative atomic finalizer with startup recovery.
+              if (config.db && committed.reservationId && currentRevision !== undefined && currentLeaseToken) {
+                // K166-04 / K166-23: Share the single authoritative atomic finalizer with mandatory ownership.
                 const finalized = finalizeAdmission({
                   db: config.db,
                   reservationId: committed.reservationId,
@@ -562,9 +563,9 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
               await runWithLease(() => {});
             }
           } catch (routeError) {
-            // Canonical atomic compensation (K166-01, K166-03, K166-09):
-            // NEVER swallow cleanup failures, and NEVER destroy a competing
-            // finalized/running session!
+            // Canonical atomic compensation (K166-01, K166-03, K166-09, K166-23):
+            // Supply BOTH currentRevision and currentLeaseToken so owned drafts
+            // enforce full ownership authority.
             const errMsg = routeError instanceof Error ? routeError.message : String(routeError);
             if (config.db) {
               const comp = compensateAdmissionReservation({
@@ -572,6 +573,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                 reservationId: committed.reservationId,
                 workSessionId: committed.session.id,
                 originId: committed.issuedOrigin?.id,
+                expectedRevision: currentRevision,
                 expectedLeaseToken: currentLeaseToken,
                 reason: errMsg,
                 eventStore: config.eventStore,
@@ -1780,6 +1782,15 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       }
       const access = requireWorkSessionMutation(config, sessionId);
       if (access) return access;
+      if (config.db) {
+        const admElig = evaluateAdmissionExecutionEligibility(config.db, sessionId);
+        if (!admElig.allowed) {
+          return {
+            content: [{ type: "text" as const, text: `admission_quarantined (${admElig.reason}): ${admElig.detail}` }],
+            isError: true,
+          };
+        }
+      }
       const result = await createWorkSessionHandoffService(config).requestHandoff({
         sessionId, toAgent, reason,
         // Scope the logical key to the authenticated caller so one principal's

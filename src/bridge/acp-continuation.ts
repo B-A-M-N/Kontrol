@@ -21,6 +21,7 @@ import { acquireCheckoutModifyLease, checkoutLeaseMetadata, renderMissionPrompt,
 import type { DispatchContext } from "./dispatch-context.js";
 import { claimOf, markContinuationDispatchFailed, markTransferredFeedbackConsumed, recordHandoffState, supersedeContinuation } from "./dispatch-context.js";
 import type { HandoffEvent } from "./dispatch-context.js";
+import { evaluateAdmissionExecutionEligibility } from "../mcp-origin/admission-reservations.js";
 
 const DISPATCH_BLOCKED_SESSION_STATUSES = new Set([...TERMINAL_STATUSES, "cancelling"]);
 
@@ -309,6 +310,19 @@ export async function dispatchAcpContinuation(
   handoff: HandoffEvent | undefined,
   outboxEvent?: DispatchOutboxEvent,
 ): Promise<"completed" | "deferred" | "failed"> {
+      if (ctx.config.db) {
+        const admElig = evaluateAdmissionExecutionEligibility(ctx.config.db, claimed.sessionId);
+        if (!admElig.allowed) {
+          ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+          if (outboxEvent) {
+            ctx.config.dispatchOutbox?.markSuspended(
+              claimOf(outboxEvent),
+              `admission_quarantined:${admElig.reason}: ${admElig.detail}`,
+            );
+          }
+          return "deferred";
+        }
+      }
       const handoffPayload = handoff?.payload as Record<string, unknown> | undefined;
       const existingRun = ctx.config.agentRegistry.getRunByWorkSessionId(claimed.sessionId);
       if (!existingRun) {

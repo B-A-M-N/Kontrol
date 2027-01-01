@@ -125,7 +125,7 @@ export function registerWorkspaceTools(
   server: McpServer,
   deps: WorkspaceToolsDeps,
 ): ReadonlySet<string> {
-  const { config, workspaces, reviewCheckpoints, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent, prepareForMutation, processSessions, scheduledExecutionPolicyFor, recordPublicationIntent, recordPublicationReceipt, recordPublicationFailure, scheduledJobFor } = deps;
+  const { config, workspaces, reviewCheckpoints, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent, resolveObservedSource, prepareForMutation, processSessions, scheduledExecutionPolicyFor, recordPublicationIntent, recordPublicationReceipt, recordPublicationFailure, scheduledJobFor } = deps;
   const scheduledExecutionPolicy = (workSessionId: string | undefined) =>
     workSessionId && scheduledExecutionPolicyFor ? scheduledExecutionPolicyFor(workSessionId) : undefined;
 
@@ -358,6 +358,9 @@ export function registerWorkspaceTools(
           workSessionId: connectionContext?.workSessionId,
           paths: [],
         });
+      const observedSourceBefore = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      let bashExitCode: number | undefined;
+      let bashRunning = false;
       const response: any = await (async () => {
         try {
           const snapshot = await processSessions.start({
@@ -372,6 +375,8 @@ export function registerWorkspaceTools(
             yieldTimeMs: Math.min(timeoutSeconds * 1_000, 10_000),
             clientMutationId: input.clientMutationId,
           });
+          bashExitCode = snapshot.exitCode;
+          bashRunning = snapshot.running;
           return processToolResponse("bash", workspaceId, snapshot, {
             command: input.command,
             workingDirectory: workingDirectory ?? ".",
@@ -389,6 +394,16 @@ export function registerWorkspaceTools(
         }
       })();
 
+      const observedSourceAfter = !bashRunning && resolveObservedSource
+        ? await resolveObservedSource(workspaceId)
+        : undefined;
+      const observedSource = !bashRunning && observedSourceBefore && observedSourceAfter
+        && observedSourceBefore.kind === observedSourceAfter.kind
+        && observedSourceBefore.ref === observedSourceAfter.ref
+        ? observedSourceAfter
+        : (observedSourceBefore !== undefined || observedSourceAfter !== undefined ? null : undefined);
+      const trackedShellInput = bashExitCode !== undefined ? { ...input, exitCode: bashExitCode } : input;
+
       if (response.isError) {
         logFailedToolResponse(config, {
           tool: toolNames.shell,
@@ -397,6 +412,7 @@ export function registerWorkspaceTools(
           command: input.command,
           commandLength: input.command.length,
         }, response.content, startedAt);
+        trackToolEvent(workspaceId, toolNames.shell, trackedShellInput, response, startedAt, observedSource);
         return response;
       }
 
@@ -418,7 +434,7 @@ export function registerWorkspaceTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
-      trackToolEvent(workspaceId, toolNames.shell, input, response, startedAt);
+      trackToolEvent(workspaceId, toolNames.shell, trackedShellInput, response, startedAt, observedSource);
 
       return {
         ...responseWithInstructions,

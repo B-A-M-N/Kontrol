@@ -22,7 +22,9 @@ import { assertWorkerWorkspaceBinding } from "./process-tool-response.js";
 import { mcpOwnerContextId } from "./owner-context.js";
 import { peerMayProposePatches, peerOwnsWorktree, peerSensitivePathDenied, peerWorkspaceDenied } from "../peer/workspace-guard.js";
 import type { DatabaseHandle } from "../db/client.js";
-import { enforceActiveOriginMutationAuthority } from "../mcp-origin/origin-authority.js";
+import { enforceActiveOriginMutationAuthority, resolveLiveConnectorInstanceId } from "../mcp-origin/origin-authority.js";
+import { createMcpOriginStore } from "../mcp-origin/origin-store.js";
+import { currentMcpRequestContext } from "./request-context.js";
 
 export interface ToolEnvelopeDeps {
   readonly config: ServerConfig;
@@ -61,8 +63,39 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     if (connectionContext?.workSessionId) return connectionContext.workSessionId;
     if (connectionContext) {
       const scopeKey = connectionContext.mcpSessionId ?? mcpOwnerContextId(connectionContext);
-      if (!scopeKey) return undefined;
-      return workspaces.getCurrentWorkSessionId(workspaceId, scopeKey);
+      if (scopeKey) {
+        const direct = workspaces.getCurrentWorkSessionId(workspaceId, scopeKey);
+        if (direct) return direct;
+      }
+      // After a server restart or client reconnect, an MCP client presenting a
+      // verified origin header (`x-kontrol-origin-id` + resume proof / verified
+      // connector instance) carries authoritative work-session attribution even
+      // before calling start_work_session on the fresh transport (Phase 8 E2E fix).
+      if (db) {
+        const reqCtx = currentMcpRequestContext();
+        const presentedOriginId = reqCtx?.presentedOriginId?.trim()
+          || connectionContext.presentedOriginId?.trim()
+          || undefined;
+        if (presentedOriginId) {
+          try {
+            const principalId = connectionContext.authenticatedPrincipalId;
+            const resumeToken = reqCtx?.presentedOriginResumeToken?.trim()
+              || connectionContext.presentedOriginResumeToken?.trim()
+              || undefined;
+            const connectorInstanceId = resolveLiveConnectorInstanceId({ connectionContext });
+            const verified = createMcpOriginStore(db).verifyOriginProof(presentedOriginId, {
+              authenticatedPrincipalId: principalId,
+              connectorInstanceId,
+              originId: presentedOriginId,
+              resumeToken,
+            });
+            if (verified.ok && verified.origin.status === "active" && verified.origin.workspaceSessionId === workspaceId) {
+              return verified.origin.workSessionId;
+            }
+          } catch { /* fail closed to undefined */ }
+        }
+      }
+      return undefined;
     }
     return workspaces.getCurrentWorkSessionId(workspaceId);
   }
@@ -146,7 +179,12 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
         ? observedSource
         : undefined;
       const basePersistedInput = shellTelemetryInput
-        ? { commandHash: shellTelemetryInput.commandHash, commandPreview: shellTelemetryInput.commandPreview, commandLength: shellTelemetryInput.commandLength }
+        ? {
+            commandHash: shellTelemetryInput.commandHash,
+            commandPreview: shellTelemetryInput.commandPreview,
+            commandLength: shellTelemetryInput.commandLength,
+            ...(typeof input.exitCode === "number" ? { exitCode: input.exitCode } : {}),
+          }
         : cleanRedactedInput;
       const persistedInput = effectiveSource
         ? { ...basePersistedInput, _kontrolSource: { kind: effectiveSource.kind, ref: effectiveSource.ref } }

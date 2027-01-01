@@ -8,6 +8,7 @@ import { z } from "zod/v4";
 import type { DatabaseHandle } from "../db/client.js";
 import type { ReviewRoute } from "../review-handoff/route-store.js";
 import type { ReviewThread } from "../review-thread/thread-store.js";
+import type { WorkSessionStatus } from "../work-sessions/types.js";
 import { createWorkspaceReviewPresetStore } from "./workspace-preset-store.js";
 
 /** Pre-authorized policy & configuration (immutable after reservation creation). */
@@ -167,12 +168,52 @@ export const AdmissionEventEnvelopeSchema = z.object({
   payload: z.record(z.string(), z.unknown()),
 }).strict();
 
+export interface AdmissionMutationAuthority {
+  reservationId: string;
+  expectedRevision: number;
+  expectedLeaseToken: string;
+}
+
+export type AdmissionOwnershipFailureCode =
+  | "lease_required"
+  | "lease_mismatch"
+  | "lease_invalid"
+  | "lease_expired"
+  | "revision_required"
+  | "revision_mismatch";
+
+export type ReconciliationState = "normal" | "inconsistent" | "quarantined" | "resolved";
+
+export type RecoveryEligibility =
+  | "eligible"
+  | "live_owner"
+  | "retry_deferred"
+  | "retry_exhausted"
+  | "terminal"
+  | "quarantined";
+
+export type AdmissionExecutionEligibility =
+  | { allowed: true }
+  | {
+      allowed: false;
+      reason: "cleanup_pending" | "admission_inconsistent" | "recovery_exhausted" | "authority_unverified";
+      reservationId?: string;
+      detail: string;
+    };
+
 export function validateAdmissionLease(
   reservation: { leaseToken?: string | null; leaseExpiresAt?: string | null },
-  expectedToken: string,
+  expectedToken: string | undefined | null,
   nowMs: number = Date.now(),
-): { ok: true; leaseExpiresAtMs: number } | { ok: false; code: "lease_mismatch" | "lease_invalid" | "lease_expired"; message: string } {
-  if (!expectedToken || reservation.leaseToken !== expectedToken) {
+): { ok: true; leaseExpiresAtMs: number } | { ok: false; code: "lease_required" | "lease_mismatch" | "lease_invalid" | "lease_expired"; message: string } {
+  if (typeof expectedToken !== "string" || expectedToken.trim().length === 0) {
+    return {
+      ok: false,
+      code: "lease_required",
+      message: "Admission mutation requires a non-empty expectedLeaseToken.",
+    };
+  }
+  if (!reservation.leaseToken || reservation.leaseToken !== expectedToken) {
     return {
       ok: false,
       code: "lease_mismatch",
@@ -195,6 +236,76 @@ export function validateAdmissionLease(
     };
   }
   return { ok: true, leaseExpiresAtMs };
+}
+
+/**
+ * Mandatory ownership authority validator for EVERY nonterminal admission mutation (K166-23).
+ * Refuses missing/empty lease tokens, missing/mismatched revisions, expired leases,
+ * and replaced lease tokens unconditionally.
+ */
+export function validateAdmissionOwnership(
+  reservation: { id: string; revision: number; leaseToken?: string | null; leaseExpiresAt?: string | null },
+  authority: { expectedRevision?: number | null; expectedLeaseToken?: string | null },
+  nowMs: number = Date.now(),
+): { ok: true; leaseExpiresAtMs: number } | { ok: false; code: AdmissionOwnershipFailureCode; message: string } {
+  if (typeof authority.expectedRevision !== "number" || !Number.isInteger(authority.expectedRevision) || authority.expectedRevision < 0) {
+    return {
+      ok: false,
+      code: "revision_required",
+      message: `Admission mutation on ${reservation.id} requires an integer expectedRevision.`,
+    };
+  }
+  if (reservation.revision !== authority.expectedRevision) {
+    return {
+      ok: false,
+      code: "revision_mismatch",
+      message: `Admission reservation ${reservation.id} revision mismatch (expected ${authority.expectedRevision}, actual ${reservation.revision}).`,
+    };
+  }
+  return validateAdmissionLease(reservation, authority.expectedLeaseToken, nowMs);
+}
+
+/**
+ * Centralized recovery eligibility decision shared by candidate selection and
+ * atomic claim acquisition (K166-31). Prevents exhausted retries, live owners,
+ * deferred retries, terminal rows, and quarantined inconsistencies from being
+ * auto-claimed in a loop.
+ */
+export function evaluateRecoveryEligibility(input: {
+  reservation: {
+    stage: string;
+    reconciliationState?: ReconciliationState;
+    recoveryAttempts: number;
+    leaseExpiresAt?: string | null;
+    nextRetryAt?: string | null;
+  };
+  nowMs: number;
+  maxAttempts?: number;
+}): RecoveryEligibility {
+  const { reservation, nowMs } = input;
+  const maxAttempts = input.maxAttempts ?? 10;
+  if (reservation.stage === "finalized" || reservation.stage === "compensated") {
+    return "terminal";
+  }
+  if (reservation.reconciliationState === "inconsistent" || reservation.reconciliationState === "quarantined") {
+    return "quarantined";
+  }
+  if (reservation.recoveryAttempts >= maxAttempts) {
+    return "retry_exhausted";
+  }
+  if (reservation.leaseExpiresAt) {
+    const leaseMs = parseIsoExpirationMs(reservation.leaseExpiresAt);
+    if (leaseMs !== null && leaseMs > nowMs) {
+      return "live_owner";
+    }
+  }
+  if (reservation.nextRetryAt) {
+    const retryMs = parseIsoExpirationMs(reservation.nextRetryAt);
+    if (retryMs !== null && retryMs > nowMs) {
+      return "retry_deferred";
+    }
+  }
+  return "eligible";
 }
 
 export function computePlannedRouteDigest(body: PlannedAdmissionRouteBody): string {
@@ -575,4 +686,276 @@ export function validateLiveRouteAgainstPlannedContract(params: {
     }
   }
   return { ok: true };
+}
+
+const ACTIVE_RECONCILABLE_SESSION_STATUSES: ReadonlySet<WorkSessionStatus> = new Set([
+  "in_progress",
+  "awaiting_review",
+  "in_review",
+  "review_in_progress",
+  "resuming",
+  "changes_requested",
+  "stale",
+  "cancelling",
+]);
+
+const HISTORICAL_COMPLETED_SESSION_STATUSES: ReadonlySet<WorkSessionStatus> = new Set([
+  "completed",
+  "approved",
+]);
+
+const TERMINAL_FAILED_OR_ABORTED_SESSION_STATUSES: ReadonlySet<WorkSessionStatus> = new Set([
+  "failed",
+  "cancelled",
+  "failed_protocol",
+  "rejected",
+]);
+
+export interface SessionAdmissionBindingSnapshot {
+  id: string;
+  workspaceSessionId: string;
+  status: WorkSessionStatus;
+  requiredRouteId?: string | null;
+  requiredRouteTransport?: string | null;
+  requiredRouteProvider?: string | null;
+  requiredRouteOwnerPrincipalId?: string | null;
+  authorOriginId?: string | null;
+  activeOriginId?: string | null;
+}
+
+/**
+ * Shared session-to-route-to-reservation consistency validator (K166-25, K166-26, K166-27).
+ *
+ * Enforces the full transaction-boundary invariant:
+ *   Finalized enforced admission
+ *     => verified reservation identity
+ *     && verified non-drafting compatible session lifecycle
+ *     && verified exact non-null required route bindings (including provider!)
+ *     && verified applicable review authority (route, thread, preset, binding)
+ *     && verified workspace and origin association.
+ */
+export function validateSessionAdmissionBinding(params: {
+  session: SessionAdmissionBindingSnapshot | undefined;
+  reservation: {
+    id: string;
+    workspaceSessionId: string;
+    workSessionId: string;
+    originId?: string;
+    routeId?: string;
+    reviewThreadId?: string;
+  };
+  plannedRoute: PlannedAdmissionRouteContract | undefined;
+  liveRoute: ReviewRoute | undefined;
+  liveThread?: ReviewThread;
+  db?: DatabaseHandle;
+}): { ok: true; lifecycleKind: "active_running" | "historical_completed" } | { ok: false; code: string; message: string; quarantine?: boolean } {
+  const { session, reservation, plannedRoute, liveRoute, liveThread, db } = params;
+  if (!session) {
+    return {
+      ok: false,
+      code: "admission_session_missing",
+      message: `Orphaned reservation ${reservation.id}: work session ${reservation.workSessionId} no longer exists.`,
+      quarantine: true,
+    };
+  }
+  if (session.id !== reservation.workSessionId) {
+    return {
+      ok: false,
+      code: "admission_session_identity_mismatch",
+      message: `Reservation ${reservation.id} references session ${reservation.workSessionId}, got ${session.id}.`,
+      quarantine: true,
+    };
+  }
+  if (session.workspaceSessionId !== reservation.workspaceSessionId) {
+    return {
+      ok: false,
+      code: "admission_workspace_mismatch",
+      message: `Reservation ${reservation.id} workspace ${reservation.workspaceSessionId} does not match session workspace ${session.workspaceSessionId}.`,
+      quarantine: true,
+    };
+  }
+
+  // K166-27: Drafting sessions MUST NEVER be certified as already-running via
+  // existing-admission reconciliation — they must go through guarded `finalizeAdmission()`.
+  if (session.status === "drafting") {
+    return {
+      ok: false,
+      code: "admission_reconcile_drafting_session_forbidden",
+      message: `Work session ${session.id} is still "drafting"; existing-admission reconciliation cannot finalize a drafting session without activating it via finalizeAdmission().`,
+      quarantine: false,
+    };
+  }
+  if (TERMINAL_FAILED_OR_ABORTED_SESSION_STATUSES.has(session.status)) {
+    return {
+      ok: false,
+      code: "admission_reconcile_terminal_cleanup_required",
+      message: `Work session ${session.id} is terminal ("${session.status}"); canonical cleanup/reconciliation is required instead of certifying finalized admission.`,
+      quarantine: true,
+    };
+  }
+
+  const isActiveRunning = ACTIVE_RECONCILABLE_SESSION_STATUSES.has(session.status);
+  const isHistoricalCompleted = HISTORICAL_COMPLETED_SESSION_STATUSES.has(session.status);
+  if (!isActiveRunning && !isHistoricalCompleted) {
+    return {
+      ok: false,
+      code: "admission_reconcile_unknown_session_status",
+      message: `Work session ${session.id} has unsupported status "${String(session.status)}".`,
+      quarantine: true,
+    };
+  }
+
+  if (!plannedRoute) {
+    return {
+      ok: false,
+      code: "admission_plan_missing",
+      message: `Reservation ${reservation.id} has no valid persisted planned route contract.`,
+      quarantine: true,
+    };
+  }
+
+  // Origin binding check when reservation carries an originId.
+  if (reservation.originId) {
+    const matchesSessionOrigin = session.authorOriginId === reservation.originId
+      || session.activeOriginId === reservation.originId;
+    if (!matchesSessionOrigin) {
+      return {
+        ok: false,
+        code: "admission_session_origin_mismatch",
+        message: `Reservation ${reservation.id} origin "${reservation.originId}" does not match work session ${session.id} origin bindings (author=${String(session.authorOriginId ?? null)}, active=${String(session.activeOriginId ?? null)}).`,
+        quarantine: true,
+      };
+    }
+  }
+
+  if (isActiveRunning) {
+    const planCheck = validateLiveRouteAgainstPlannedContract({
+      plan: plannedRoute,
+      liveRoute,
+      liveThread,
+      expectedWorkSessionId: reservation.workSessionId,
+      expectedRouteId: reservation.routeId,
+      expectedThreadId: reservation.reviewThreadId,
+      requireConcreteIdentity: true,
+      db,
+    });
+    if (!planCheck.ok) {
+      return { ok: false, code: planCheck.code, message: planCheck.message, quarantine: true };
+    }
+  } else {
+    // Historical completed/approved sessions may have closed routes/threads, but
+    // the route identity, transport, provider, owner, and plan schema MUST still match.
+    const activatedCheck = ActivatedAdmissionPlanSchema.safeParse(plannedRoute);
+    if (!activatedCheck.success) {
+      return {
+        ok: false,
+        code: "admission_activated_identity_incomplete",
+        message: activatedCheck.error.issues.map((i) => i.message).join("; "),
+        quarantine: true,
+      };
+    }
+    if (!liveRoute) {
+      return {
+        ok: false,
+        code: "admission_route_missing",
+        message: `Historical completed session ${session.id} has no associated review route record.`,
+        quarantine: true,
+      };
+    }
+    if (liveRoute.id !== plannedRoute.expectedRouteId) {
+      return {
+        ok: false,
+        code: "admission_route_replaced",
+        message: `Planned route ${plannedRoute.expectedRouteId} does not match session route ${liveRoute.id}.`,
+        quarantine: true,
+      };
+    }
+    if (liveRoute.deliveryTransport !== plannedRoute.deliveryTransport) {
+      return {
+        ok: false,
+        code: "admission_route_transport_mismatch",
+        message: `Route deliveryTransport mismatch (planned=${plannedRoute.deliveryTransport}, live=${liveRoute.deliveryTransport}).`,
+        quarantine: true,
+      };
+    }
+    if ((liveRoute.webuiProvider ?? null) !== plannedRoute.webuiProvider) {
+      return {
+        ok: false,
+        code: "admission_route_provider_mismatch",
+        message: `Route webuiProvider mismatch (planned=${String(plannedRoute.webuiProvider)}, live=${String(liveRoute.webuiProvider ?? null)}).`,
+        quarantine: true,
+      };
+    }
+    if (liveRoute.ownerPrincipalId !== plannedRoute.ownerPrincipalId) {
+      return {
+        ok: false,
+        code: "admission_route_owner_mismatch",
+        message: `Route ownerPrincipalId mismatch (planned=${plannedRoute.ownerPrincipalId}, live=${liveRoute.ownerPrincipalId}).`,
+        quarantine: true,
+      };
+    }
+  }
+
+  // K166-25 & K166-26: Exact non-null comparison of ALL required route columns
+  // on `work_sessions` — missing/null columns are NEVER skipped!
+  const requiredBindings: ReadonlyArray<{
+    field: string;
+    code: string;
+    actual: string | null;
+    expected: string | null;
+    allowNull: boolean;
+  }> = [
+    {
+      field: "requiredRouteId",
+      code: "admission_session_required_route_id_mismatch",
+      actual: session.requiredRouteId ?? null,
+      expected: liveRoute!.id,
+      allowNull: false,
+    },
+    {
+      field: "requiredRouteTransport",
+      code: "admission_session_required_route_transport_mismatch",
+      actual: session.requiredRouteTransport ?? null,
+      expected: liveRoute!.deliveryTransport,
+      allowNull: false,
+    },
+    {
+      field: "requiredRouteProvider",
+      code: "admission_session_required_route_provider_mismatch",
+      actual: session.requiredRouteProvider ?? null,
+      expected: liveRoute!.webuiProvider ?? null,
+      allowNull: true,
+    },
+    {
+      field: "requiredRouteOwnerPrincipalId",
+      code: "admission_session_required_route_owner_mismatch",
+      actual: session.requiredRouteOwnerPrincipalId ?? null,
+      expected: liveRoute!.ownerPrincipalId,
+      allowNull: false,
+    },
+  ];
+
+  for (const check of requiredBindings) {
+    if (!check.allowNull && check.actual === null) {
+      return {
+        ok: false,
+        code: "admission_session_required_route_missing",
+        message: `Work session ${session.id} is missing required column "${check.field}" (expected ${JSON.stringify(check.expected)}).`,
+        quarantine: true,
+      };
+    }
+    if (check.actual !== check.expected) {
+      return {
+        ok: false,
+        code: check.code,
+        message: `Work session ${session.id} "${check.field}" mismatch (session=${JSON.stringify(check.actual)}, route=${JSON.stringify(check.expected)}).`,
+        quarantine: true,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    lifecycleKind: isActiveRunning ? "active_running" : "historical_completed",
+  };
 }

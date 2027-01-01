@@ -2803,6 +2803,7 @@ async function testGate11SourceAuditP1P2P3() {
       });
       const orig = createMcpOriginStore(h.db).createOrigin({ workspaceSessionId: workspaceId, workSessionId: sess.id, authenticatedPrincipalId: "agent-g11-a" });
       const resStore = createAdmissionReservationStore(h.db);
+      const corruptNowMs = Date.now() - 10_000;
       const res = resStore.createReservation({
         workspaceSessionId: workspaceId,
         workSessionId: sess.id,
@@ -2811,12 +2812,12 @@ async function testGate11SourceAuditP1P2P3() {
         requestDigest: "d-corrupt",
         // Expired owner lease so startup recovery is legally allowed to claim it (K166-02).
         leaseMs: 1_000,
-        nowMs: Date.now() - 10_000,
+        nowMs: corruptNowMs,
         plannedRoute: { reviewTarget: "webui", deliveryTransport: "native_cdp", webuiProvider: "chatgpt", browserProfileId: "prof-g11", ownerPrincipalId: "rev-g11", ownerContextId: "owner-ctx-g11" },
       });
-      const rc = resStore.transitionReservation({ id: res.id, expectedStage: "reserved", expectedRevision: res.revision, nextStage: "route_created", updates: { routeId: route.id } });
+      const rc = resStore.transitionReservation({ id: res.id, expectedStage: "reserved", expectedRevision: res.revision, expectedLeaseToken: res.leaseToken!, nextStage: "route_created", updates: { routeId: route.id }, nowMs: corruptNowMs });
       assert.equal(rc.ok, true);
-      const act = resStore.transitionReservation({ id: res.id, expectedStage: "route_created", expectedRevision: rc.ok ? rc.reservation.revision : 0, nextStage: "activated", updates: { routeId: route.id } });
+      const act = resStore.transitionReservation({ id: res.id, expectedStage: "route_created", expectedRevision: rc.ok ? rc.reservation.revision : 0, expectedLeaseToken: res.leaseToken!, nextStage: "activated", updates: { routeId: route.id }, nowMs: corruptNowMs });
       assert.equal(act.ok, true);
       // Corrupt persisted JSON directly in SQLite!
       h.db.sqlite.prepare("update work_session_admission_reservations set planned_route_json = '{corrupt' where id = ?").run(res.id);
@@ -2863,6 +2864,8 @@ async function testGate11SourceAuditP1P2P3() {
         db: h.db,
         reservationId: res.id,
         workSessionId: sess.id,
+        expectedRevision: res.revision,
+        expectedLeaseToken: res.leaseToken!,
         reason: "injected failure",
         eventStore: h.eventStore,
         beforeAuthorityClose: () => { throw new Error("simulated SQLite failure during closeReviewAuthority"); },

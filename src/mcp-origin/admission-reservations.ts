@@ -1,11 +1,8 @@
 /**
- * Durable two-phase admission reservation persistence, ownership leases, and
- * compare-and-swap lifecycle transitions (K166-02, K166-05, K166-09).
- *
- * Generic unguarded `updateStage()` is intentionally eliminated: every stage
- * mutation goes through `transitionReservation()` with exact expected stage,
- * expected revision, optional expected leaseToken, legal-transition checking,
- * and `changes === 1` enforcement.
+ * Durable two-phase admission reservation persistence, ownership leases,
+ * compare-and-swap lifecycle transitions, atomic event-delivery fencing,
+ * durable reconciliation state, and execution quarantine eligibility
+ * (K166-02, K166-05, K166-09, K166-23, K166-28, K166-29, K166-31, K166-33, K166-34).
  */
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
@@ -18,12 +15,18 @@ import {
 import {
   AdmissionEventEnvelopeSchema,
   PlannedAdmissionRouteSchema,
+  evaluateRecoveryEligibility,
   normalizePlannedAdmissionRouteContract,
   parseAndValidatePlannedRoute,
   validateAdmissionLease,
+  validateAdmissionOwnership,
   type AdmissionEventEnvelope,
+  type AdmissionExecutionEligibility,
+  type AdmissionOwnershipFailureCode,
   type PlannedAdmissionRouteContract,
   type PlannedAdmissionRouteInput,
+  type ReconciliationState,
+  type RecoveryEligibility,
 } from "./admission-contract.js";
 
 export type AdmissionReservationStage =
@@ -38,6 +41,8 @@ export type AdmissionReservationStage =
 export const DEFAULT_RESERVATION_TTL_MS = 5 * 60_000;
 export const DEFAULT_ADMISSION_LEASE_MS = 60_000;
 export const MAX_ADMISSION_RECOVERY_ATTEMPTS = 10;
+export const DEFAULT_RECOVERY_BATCH_SIZE = 50;
+export const DEFAULT_EVENT_REPLAY_BATCH_SIZE = 100;
 
 const LEGAL_STAGE_TRANSITIONS: Record<AdmissionReservationStage, ReadonlySet<AdmissionReservationStage>> = {
   reserved: new Set(["route_created", "activated", "cleanup_pending", "compensated"]),
@@ -81,13 +86,27 @@ export interface AdmissionReservation {
   revision: number;
   eventDeliveryPending: boolean;
   eventDeliveryError?: string;
+  pendingEventId?: string;
+  eventDeliveryRevision: number;
   pendingEventEnvelope?: AdmissionEventEnvelope;
   pendingEventEnvelopeInvalid?: string;
+  reconciliationState: ReconciliationState;
+  reconciliationCode?: string;
+  reconciliationFirstDetectedAt?: string;
+  reconciliationLastDetectedAt?: string;
+  reconciliationResolvedAt?: string;
   recoveryAttempts: number;
   nextRetryAt?: string;
   errorMessage?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+function normalizeReconciliationState(value: string | null | undefined): ReconciliationState {
+  if (value === "inconsistent" || value === "quarantined" || value === "resolved") {
+    return value;
+  }
+  return "normal";
 }
 
 function rowToReservation(row: WorkSessionAdmissionReservationRow): AdmissionReservation {
@@ -126,8 +145,15 @@ function rowToReservation(row: WorkSessionAdmissionReservationRow): AdmissionRes
     revision: Number(row.revision ?? 0),
     eventDeliveryPending: Number(row.eventDeliveryPending ?? 0) === 1,
     eventDeliveryError: row.eventDeliveryError ?? undefined,
+    pendingEventId: row.pendingEventId ?? pendingEventEnvelope?.eventId ?? undefined,
+    eventDeliveryRevision: Number(row.eventDeliveryRevision ?? 0),
     ...(pendingEventEnvelope ? { pendingEventEnvelope } : {}),
     ...(pendingEventEnvelopeInvalid ? { pendingEventEnvelopeInvalid } : {}),
+    reconciliationState: normalizeReconciliationState(row.reconciliationState),
+    reconciliationCode: row.reconciliationCode ?? undefined,
+    reconciliationFirstDetectedAt: row.reconciliationFirstDetectedAt ?? undefined,
+    reconciliationLastDetectedAt: row.reconciliationLastDetectedAt ?? undefined,
+    reconciliationResolvedAt: row.reconciliationResolvedAt ?? undefined,
     recoveryAttempts: Number(row.recoveryAttempts ?? 0),
     nextRetryAt: row.nextRetryAt ?? undefined,
     errorMessage: row.errorMessage ?? undefined,
@@ -138,7 +164,19 @@ function rowToReservation(row: WorkSessionAdmissionReservationRow): AdmissionRes
 
 export type TransitionReservationResult =
   | { ok: true; reservation: AdmissionReservation }
-  | { ok: false; code: "not_found" | "illegal_transition" | "cas_conflict" | "lease_mismatch" | "lease_invalid" | "lease_expired"; message: string };
+  | {
+      ok: false;
+      code:
+        | "not_found"
+        | "illegal_transition"
+        | "cas_conflict"
+        | AdmissionOwnershipFailureCode;
+      message: string;
+    };
+
+export type EventDeliveryUpdateResult =
+  | { ok: true; deliveryRevision: number }
+  | { ok: false; code: "stale_event_delivery"; message: string };
 
 export function createAdmissionReservationStore(db: DatabaseHandle) {
   function get(id: string): AdmissionReservation | undefined {
@@ -221,6 +259,13 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
       eventDeliveryPending: 0,
       eventDeliveryError: null,
       pendingEventEnvelopeJson: null,
+      pendingEventId: null,
+      eventDeliveryRevision: 0,
+      reconciliationState: "normal",
+      reconciliationCode: null,
+      reconciliationFirstDetectedAt: null,
+      reconciliationLastDetectedAt: null,
+      reconciliationResolvedAt: null,
       recoveryAttempts: 0,
       nextRetryAt: null,
       errorMessage: null,
@@ -231,15 +276,16 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
   }
 
   /**
-   * Guarded compare-and-swap stage transition (K166-05).
-   * Enforces legal lifecycle graph, exact `expectedStage`, exact `expectedRevision`,
-   * optional `expectedLeaseToken`, and `changes === 1`.
+   * Guarded compare-and-swap stage transition (K166-05, K166-23).
+   * Enforces legal lifecycle graph, exact `expectedStage`, mandatory
+   * `expectedRevision` AND mandatory unexpired `expectedLeaseToken`, and
+   * `changes === 1`.
    */
   function transitionReservation(input: {
     id: string;
     expectedStage: AdmissionReservationStage;
     expectedRevision: number;
-    expectedLeaseToken?: string;
+    expectedLeaseToken: string;
     nextStage: AdmissionReservationStage;
     updates?: {
       routeId?: string | null;
@@ -252,6 +298,11 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
       eventDeliveryPending?: boolean;
       eventDeliveryError?: string | null;
       pendingEventEnvelope?: AdmissionEventEnvelope | null;
+      reconciliationState?: ReconciliationState;
+      reconciliationCode?: string | null;
+      reconciliationFirstDetectedAt?: string | null;
+      reconciliationLastDetectedAt?: string | null;
+      reconciliationResolvedAt?: string | null;
     };
     nowMs?: number;
   }): TransitionReservationResult {
@@ -267,33 +318,34 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
     if (!existing) {
       return { ok: false, code: "not_found", message: `Admission reservation ${input.id} not found.` };
     }
-    if (existing.stage !== input.expectedStage || existing.revision !== input.expectedRevision) {
+    if (existing.stage !== input.expectedStage) {
       return {
         ok: false,
         code: "cas_conflict",
-        message: `Reservation ${input.id} CAS mismatch (expected ${input.expectedStage}@r${input.expectedRevision}, actual ${existing.stage}@r${existing.revision}).`,
+        message: `Reservation ${input.id} stage mismatch (expected ${input.expectedStage}, actual ${existing.stage}).`,
       };
     }
-    if (input.expectedLeaseToken !== undefined) {
-      const leaseCheck = validateAdmissionLease(existing, input.expectedLeaseToken, nowMs);
-      if (!leaseCheck.ok) {
-        return {
-          ok: false,
-          code: leaseCheck.code,
-          message: leaseCheck.message,
-        };
-      }
+    // K166-23: Ownership authority (revision + unexpired lease token) is MANDATORY.
+    const ownership = validateAdmissionOwnership(
+      existing,
+      { expectedRevision: input.expectedRevision, expectedLeaseToken: input.expectedLeaseToken },
+      nowMs,
+    );
+    if (!ownership.ok) {
+      return {
+        ok: false,
+        code: ownership.code,
+        message: ownership.message,
+      };
     }
+
     const nowIso = new Date(nowMs).toISOString();
     const u = input.updates;
-    const predicates = [
-      eq(workSessionAdmissionReservations.id, input.id),
-      eq(workSessionAdmissionReservations.stage, input.expectedStage),
-      eq(workSessionAdmissionReservations.revision, input.expectedRevision),
-    ];
-    if (input.expectedLeaseToken !== undefined) {
-      predicates.push(eq(workSessionAdmissionReservations.leaseToken, input.expectedLeaseToken));
-    }
+    const envelopeUpdating = u?.pendingEventEnvelope !== undefined;
+    const nextEventDeliveryRevision = envelopeUpdating
+      ? existing.eventDeliveryRevision + 1
+      : existing.eventDeliveryRevision;
+
     const result = db.db.update(workSessionAdmissionReservations)
       .set({
         stage: input.nextStage,
@@ -307,12 +359,30 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
         ...(u?.clearLease ? { leaseToken: null, leaseExpiresAt: null } : {}),
         ...(u?.eventDeliveryPending !== undefined ? { eventDeliveryPending: u.eventDeliveryPending ? 1 : 0 } : {}),
         ...(u?.eventDeliveryError !== undefined ? { eventDeliveryError: u.eventDeliveryError } : {}),
-        ...(u?.pendingEventEnvelope !== undefined
-          ? { pendingEventEnvelopeJson: u.pendingEventEnvelope ? JSON.stringify(u.pendingEventEnvelope) : null }
+        ...(envelopeUpdating
+          ? {
+              pendingEventEnvelopeJson: u.pendingEventEnvelope ? JSON.stringify(u.pendingEventEnvelope) : null,
+              pendingEventId: u.pendingEventEnvelope ? u.pendingEventEnvelope.eventId : null,
+              eventDeliveryRevision: nextEventDeliveryRevision,
+            }
           : {}),
+        ...(u?.reconciliationState !== undefined ? { reconciliationState: u.reconciliationState } : {}),
+        ...(u?.reconciliationCode !== undefined ? { reconciliationCode: u.reconciliationCode } : {}),
+        ...(u?.reconciliationFirstDetectedAt !== undefined
+          ? { reconciliationFirstDetectedAt: u.reconciliationFirstDetectedAt }
+          : {}),
+        ...(u?.reconciliationLastDetectedAt !== undefined
+          ? { reconciliationLastDetectedAt: u.reconciliationLastDetectedAt }
+          : {}),
+        ...(u?.reconciliationResolvedAt !== undefined ? { reconciliationResolvedAt: u.reconciliationResolvedAt } : {}),
         updatedAt: nowIso,
       })
-      .where(and(...predicates))
+      .where(and(
+        eq(workSessionAdmissionReservations.id, input.id),
+        eq(workSessionAdmissionReservations.stage, input.expectedStage),
+        eq(workSessionAdmissionReservations.revision, input.expectedRevision),
+        eq(workSessionAdmissionReservations.leaseToken, input.expectedLeaseToken),
+      ))
       .run();
     if (result.changes !== 1) {
       return {
@@ -325,24 +395,83 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
   }
 
   /**
+   * Durably persist an unresolved reconciliation inconsistency / quarantine
+   * independently of transient recovery lease ownership (K166-28).
+   */
+  function markReconciliationInconsistent(input: {
+    id: string;
+    expectedRevision: number;
+    expectedLeaseToken: string;
+    code: string;
+    message: string;
+    quarantine?: boolean;
+    clearLease?: boolean;
+    nowMs?: number;
+  }): { ok: true; reservation: AdmissionReservation } | { ok: false; code: string; message: string } {
+    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const existing = get(input.id);
+    if (!existing) {
+      return { ok: false, code: "not_found", message: `Admission reservation ${input.id} not found.` };
+    }
+    const ownership = validateAdmissionOwnership(
+      existing,
+      { expectedRevision: input.expectedRevision, expectedLeaseToken: input.expectedLeaseToken },
+      nowMs,
+    );
+    if (!ownership.ok) {
+      return { ok: false, code: ownership.code, message: ownership.message };
+    }
+    const targetState: ReconciliationState = input.quarantine ? "quarantined" : "inconsistent";
+    const firstDetectedAt = existing.reconciliationFirstDetectedAt ?? nowIso;
+    const clearLease = input.clearLease !== false;
+    const updated = db.db.update(workSessionAdmissionReservations)
+      .set({
+        reconciliationState: targetState,
+        reconciliationCode: input.code,
+        reconciliationFirstDetectedAt: firstDetectedAt,
+        reconciliationLastDetectedAt: nowIso,
+        reconciliationResolvedAt: null,
+        errorMessage: `${targetState}: ${input.code}: ${input.message}`,
+        revision: existing.revision + 1,
+        ...(clearLease ? { leaseToken: null, leaseExpiresAt: null } : {}),
+        updatedAt: nowIso,
+      })
+      .where(and(
+        eq(workSessionAdmissionReservations.id, existing.id),
+        eq(workSessionAdmissionReservations.revision, input.expectedRevision),
+        eq(workSessionAdmissionReservations.leaseToken, input.expectedLeaseToken),
+      ))
+      .run();
+    if (updated.changes !== 1) {
+      return { ok: false, code: "cas_conflict", message: `Reservation ${existing.id} changed concurrently while marking inconsistent.` };
+    }
+    return { ok: true, reservation: get(existing.id)! };
+  }
+
+  /**
    * Extend the live owner's lease during long-running materialization.
    * Refuses expired or mismatched leases so an already-lost owner can NEVER
-   * resurrect ownership (K166-15, NC-27).
+   * resurrect ownership (K166-15, K166-34D, NC-27).
    */
   function heartbeatLease(input: {
     id: string;
     leaseToken: string;
+    expectedRevision?: number;
     leaseMs?: number;
     nowMs?: number;
-  }): { ok: true; leaseExpiresAt: string; revision: number } | { ok: false; code: "lease_mismatch" | "lease_invalid" | "lease_expired" | "terminal" } {
-    const nowMs = input.nowMs ?? Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const leaseExpiresAt = new Date(nowMs + Math.max(1_000, input.leaseMs ?? DEFAULT_ADMISSION_LEASE_MS)).toISOString();
+  }): { ok: true; leaseExpiresAt: string; revision: number } | { ok: false; code: AdmissionOwnershipFailureCode | "terminal" } {
     return db.sqlite.transaction(() => {
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const leaseExpiresAt = new Date(nowMs + Math.max(1_000, input.leaseMs ?? DEFAULT_ADMISSION_LEASE_MS)).toISOString();
       const existing = get(input.id);
       if (!existing) return { ok: false as const, code: "lease_mismatch" as const };
       if (existing.stage === "finalized" || existing.stage === "compensated") {
         return { ok: false as const, code: "terminal" as const };
+      }
+      if (input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) {
+        return { ok: false as const, code: "revision_mismatch" as const };
       }
       const leaseCheck = validateAdmissionLease(existing, input.leaseToken, nowMs);
       if (!leaseCheck.ok) {
@@ -358,6 +487,7 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
           eq(workSessionAdmissionReservations.id, input.id),
           eq(workSessionAdmissionReservations.leaseToken, input.leaseToken),
           eq(workSessionAdmissionReservations.leaseExpiresAt, existing.leaseExpiresAt!),
+          eq(workSessionAdmissionReservations.revision, existing.revision),
           inArray(workSessionAdmissionReservations.stage, ["reserved", "route_created", "activated", "cleanup_pending"]),
         ))
         .run();
@@ -367,62 +497,95 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
   }
 
   /**
-   * Atomically list candidate reservations eligible for recovery (K166-02).
-   * Fresh unexpired reservations owned by a live lease are NEVER included.
-   * Malformed/unparseable `leaseExpiresAt` values are treated as expired so they
-   * cannot wedge permanently behind lexicographic string comparison.
+   * Bounded, fair selection of recovery candidates (K166-02, K166-31, K166-34).
+   * - Excludes terminal, quarantined/inconsistent, and retry-exhausted rows in SQL.
+   * - Orders deterministically by `(updated_at ASC, id ASC)` so repeatedly failing
+   *   rows (which advance `updated_at` and `next_retry_at`) never starve newer work.
+   * - Evaluates strict `evaluateRecoveryEligibility` on each fetched row so
+   *   malformed lease/retry timestamps never silently bypass or wedge recovery.
    */
-  function listRecoveryCandidates(nowMs: number = Date.now()): AdmissionReservation[] {
-    const rows = db.db.select().from(workSessionAdmissionReservations)
-      .where(inArray(workSessionAdmissionReservations.stage, ["reserved", "route_created", "activated", "cleanup_pending"]))
-      .all();
-    return rows
-      .filter((row) => {
-        if (row.leaseExpiresAt) {
-          const leaseMs = Date.parse(row.leaseExpiresAt);
-          if (Number.isFinite(leaseMs) && leaseMs > nowMs) return false;
+  function listRecoveryCandidates(
+    nowMs: number = Date.now(),
+    opts?: { limit?: number; afterUpdatedAt?: string; afterId?: string },
+  ): { candidates: AdmissionReservation[]; hasMore: boolean; nextCursor?: { updatedAt: string; id: string } } {
+    const limit = Math.max(1, Math.min(500, opts?.limit ?? DEFAULT_RECOVERY_BATCH_SIZE));
+    // Fetch a small bounded window; filter live_owner / retry_deferred in JS so
+    // malformed ISO timestamps are still handled strictly by evaluateRecoveryEligibility.
+    const scanLimit = Math.max(limit * 4, 200);
+    const hasCursor = Boolean(opts?.afterUpdatedAt && opts?.afterId);
+    const rows = hasCursor
+      ? db.sqlite.prepare(`
+          select * from work_session_admission_reservations
+           where stage in ('reserved', 'route_created', 'activated', 'cleanup_pending')
+             and reconciliation_state = 'normal'
+             and recovery_attempts < ?
+             and (updated_at > ? or (updated_at = ? and id > ?))
+           order by updated_at asc, id asc
+           limit ?
+        `).all(MAX_ADMISSION_RECOVERY_ATTEMPTS, opts!.afterUpdatedAt, opts!.afterUpdatedAt, opts!.afterId, scanLimit + 1) as Array<Record<string, unknown>>
+      : db.sqlite.prepare(`
+          select * from work_session_admission_reservations
+           where stage in ('reserved', 'route_created', 'activated', 'cleanup_pending')
+             and reconciliation_state = 'normal'
+             and recovery_attempts < ?
+           order by updated_at asc, id asc
+           limit ?
+        `).all(MAX_ADMISSION_RECOVERY_ATTEMPTS, scanLimit + 1) as Array<Record<string, unknown>>;
+
+    const eligible: AdmissionReservation[] = [];
+    let truncatedByLimit = false;
+    let lastScanned: { updatedAt: string; id: string } | undefined;
+
+    for (let i = 0; i < Math.min(rows.length, scanLimit); i += 1) {
+      const r = rawRowToReservation(rows[i]!);
+      lastScanned = { updatedAt: r.updatedAt, id: r.id };
+      const elig = evaluateRecoveryEligibility({
+        reservation: r,
+        nowMs,
+        maxAttempts: MAX_ADMISSION_RECOVERY_ATTEMPTS,
+      });
+      if (elig === "eligible") {
+        if (eligible.length >= limit) {
+          truncatedByLimit = true;
+          break;
         }
-        if (row.nextRetryAt) {
-          const retryMs = Date.parse(row.nextRetryAt);
-          if (Number.isFinite(retryMs) && retryMs > nowMs) return false;
-        }
-        return true;
-      })
-      .map(rowToReservation);
+        eligible.push(r);
+      }
+    }
+    const hasMore = truncatedByLimit || rows.length > scanLimit;
+    return {
+      candidates: eligible,
+      hasMore,
+      ...(hasMore && lastScanned ? { nextCursor: lastScanned } : {}),
+    };
   }
 
   /**
-   * Atomically claim an abandoned/retry-due reservation for this recovery worker.
-   * Refuses fresh reservations whose owner lease is still active!
+   * Atomically claim an eligible reservation for this recovery worker (K166-02, K166-31, K166-34D).
+   * Resolves effective `nowMs` inside the immediate SQLite transaction when not
+   * explicitly injected, and enforces `evaluateRecoveryEligibility` atomically.
    */
   function claimForRecovery(input: {
     id: string;
     recoveryInstanceId: string;
     leaseMs?: number;
     nowMs?: number;
-  }): { ok: true; reservation: AdmissionReservation } | { ok: false; reason: "not_found" | "terminal" | "live_owner" | "retry_deferred" | "cas_conflict" } {
-    const nowMs = input.nowMs ?? Date.now();
-    const nowIso = new Date(nowMs).toISOString();
+  }): { ok: true; reservation: AdmissionReservation } | { ok: false; reason: Exclude<RecoveryEligibility, "eligible"> | "not_found" | "cas_conflict" } {
     const newLeaseToken = `alease_rec_${randomUUID()}`;
-    const newLeaseExpiresAt = new Date(nowMs + Math.max(1_000, input.leaseMs ?? DEFAULT_ADMISSION_LEASE_MS)).toISOString();
 
     return db.sqlite.transaction(() => {
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const newLeaseExpiresAt = new Date(nowMs + Math.max(1_000, input.leaseMs ?? DEFAULT_ADMISSION_LEASE_MS)).toISOString();
       const existing = get(input.id);
       if (!existing) return { ok: false as const, reason: "not_found" as const };
-      if (existing.stage === "finalized" || existing.stage === "compensated") {
-        return { ok: false as const, reason: "terminal" as const };
-      }
-      if (existing.leaseExpiresAt) {
-        const leaseMs = Date.parse(existing.leaseExpiresAt);
-        if (Number.isFinite(leaseMs) && leaseMs > nowMs) {
-          return { ok: false as const, reason: "live_owner" as const };
-        }
-      }
-      if (existing.nextRetryAt) {
-        const retryMs = Date.parse(existing.nextRetryAt);
-        if (Number.isFinite(retryMs) && retryMs > nowMs) {
-          return { ok: false as const, reason: "retry_deferred" as const };
-        }
+      const eligibility = evaluateRecoveryEligibility({
+        reservation: existing,
+        nowMs,
+        maxAttempts: MAX_ADMISSION_RECOVERY_ATTEMPTS,
+      });
+      if (eligibility !== "eligible") {
+        return { ok: false as const, reason: eligibility };
       }
       const updated = db.db.update(workSessionAdmissionReservations)
         .set({
@@ -437,6 +600,7 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
           eq(workSessionAdmissionReservations.id, existing.id),
           eq(workSessionAdmissionReservations.stage, existing.stage),
           eq(workSessionAdmissionReservations.revision, existing.revision),
+          eq(workSessionAdmissionReservations.reconciliationState, "normal"),
         ))
         .run();
       if (updated.changes !== 1) return { ok: false as const, reason: "cas_conflict" as const };
@@ -444,67 +608,149 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
     }).immediate();
   }
 
-  /** Record post-commit event notification delivery state WITHOUT touching stage (K166-03/17/18). */
-  function markEventDeliveryStatus(
-    id: string,
-    pending: boolean,
-    error?: string | null,
-    expectedEventId?: string,
-  ): void {
-    const nowIso = new Date().toISOString();
-    if (!pending && expectedEventId) {
-      // Only clear if the envelope still matches expectedEventId so concurrent replays stay safe.
-      const existing = get(id);
-      if (existing?.pendingEventEnvelope && existing.pendingEventEnvelope.eventId !== expectedEventId) {
-        return;
+  /**
+   * Atomic conditional event acknowledgement (K166-29).
+   * Succeeds ONLY when the exact `(reservationId, pendingEventId, expectedDeliveryRevision)`
+   * is still pending (`event_delivery_pending = 1`).
+   */
+  function acknowledgeAdmissionEvent(input: {
+    reservationId: string;
+    eventId: string;
+    expectedDeliveryRevision: number;
+    nowMs?: number;
+  }): EventDeliveryUpdateResult {
+    return db.sqlite.transaction(() => {
+      const nowIso = new Date(input.nowMs ?? Date.now()).toISOString();
+      const result = db.sqlite.prepare(`
+        update work_session_admission_reservations
+           set event_delivery_pending = 0,
+               pending_event_id = null,
+               pending_event_envelope_json = null,
+               event_delivery_error = null,
+               event_delivery_revision = event_delivery_revision + 1,
+               updated_at = ?
+         where id = ?
+           and event_delivery_pending = 1
+           and pending_event_id = ?
+           and event_delivery_revision = ?
+      `).run(nowIso, input.reservationId, input.eventId, input.expectedDeliveryRevision);
+      if (result.changes !== 1) {
+        return {
+          ok: false as const,
+          code: "stale_event_delivery" as const,
+          message: `Event ${input.eventId} (deliveryRevision=${input.expectedDeliveryRevision}) on reservation ${input.reservationId} is no longer pending.`,
+        };
       }
-    }
-    db.db.update(workSessionAdmissionReservations)
-      .set({
-        eventDeliveryPending: pending ? 1 : 0,
-        eventDeliveryError: pending ? (error ?? "event delivery pending") : null,
-        ...(!pending ? { pendingEventEnvelopeJson: null } : {}),
-        updatedAt: nowIso,
-      })
-      .where(eq(workSessionAdmissionReservations.id, id))
-      .run();
+      return { ok: true as const, deliveryRevision: input.expectedDeliveryRevision + 1 };
+    }).immediate();
   }
 
-  function listPendingEventDeliveries(): AdmissionReservation[] {
-    return db.db.select().from(workSessionAdmissionReservations)
-      .where(and(
-        eq(workSessionAdmissionReservations.eventDeliveryPending, 1),
-        inArray(workSessionAdmissionReservations.stage, ["finalized", "compensated"]),
-      ))
-      .all()
-      .map(rowToReservation);
+  /**
+   * Atomic conditional event failure recording (K166-29).
+   * NEVER flips `event_delivery_pending` from `0` back to `1` and NEVER touches
+   * an already-acknowledged or superseded event delivery!
+   */
+  function recordAdmissionEventFailure(input: {
+    reservationId: string;
+    eventId: string | null;
+    expectedDeliveryRevision: number;
+    error: string;
+    nowMs?: number;
+  }): EventDeliveryUpdateResult {
+    return db.sqlite.transaction(() => {
+      const nowIso = new Date(input.nowMs ?? Date.now()).toISOString();
+      const result = input.eventId !== null
+        ? db.sqlite.prepare(`
+            update work_session_admission_reservations
+               set event_delivery_error = ?,
+                   updated_at = ?
+             where id = ?
+               and event_delivery_pending = 1
+               and pending_event_id = ?
+               and event_delivery_revision = ?
+          `).run(input.error, nowIso, input.reservationId, input.eventId, input.expectedDeliveryRevision)
+        : db.sqlite.prepare(`
+            update work_session_admission_reservations
+               set event_delivery_error = ?,
+                   updated_at = ?
+             where id = ?
+               and event_delivery_pending = 1
+               and pending_event_id is null
+               and event_delivery_revision = ?
+          `).run(input.error, nowIso, input.reservationId, input.expectedDeliveryRevision);
+      if (result.changes !== 1) {
+        return {
+          ok: false as const,
+          code: "stale_event_delivery" as const,
+          message: `Late failure ignored: event ${String(input.eventId)} (deliveryRevision=${input.expectedDeliveryRevision}) on reservation ${input.reservationId} is already acknowledged or superseded.`,
+        };
+      }
+      return { ok: true as const, deliveryRevision: input.expectedDeliveryRevision };
+    }).immediate();
   }
 
+  /**
+   * Bounded pending-event delivery query ordered fairly by `(updated_at ASC, id ASC)` (K166-34).
+   */
+  function listPendingEventDeliveries(opts?: {
+    limit?: number;
+  }): { deliveries: AdmissionReservation[]; hasMore: boolean } {
+    const limit = Math.max(1, Math.min(500, opts?.limit ?? DEFAULT_EVENT_REPLAY_BATCH_SIZE));
+    const rows = db.sqlite.prepare(`
+      select * from work_session_admission_reservations
+       where event_delivery_pending = 1
+         and stage in ('finalized', 'compensated')
+       order by updated_at asc, id asc
+       limit ?
+    `).all(limit + 1) as Array<Record<string, unknown>>;
+    const hasMore = rows.length > limit;
+    return {
+      deliveries: rows.slice(0, limit).map(rawRowToReservation),
+      hasMore,
+    };
+  }
+
+  /**
+   * Pure SQLite indexed aggregate health queries (K166-28, K166-34A).
+   * Uses targeted indexed COUNT(*) queries so latency stays sub-millisecond
+   * even with 100,000+ historical finalized reservations.
+   */
   function countByHealth(): {
     cleanupPending: number;
     unrecoverable: number;
     eventDeliveryPending: number;
+    inconsistent: number;
+    quarantined: number;
   } {
-    const rows = db.db.select({
-      stage: workSessionAdmissionReservations.stage,
-      recoveryAttempts: workSessionAdmissionReservations.recoveryAttempts,
-      eventDeliveryPending: workSessionAdmissionReservations.eventDeliveryPending,
-    }).from(workSessionAdmissionReservations).all();
-    let cleanupPending = 0;
-    let unrecoverable = 0;
-    let eventDeliveryPending = 0;
-    for (const r of rows) {
-      if (r.stage === "cleanup_pending") {
-        cleanupPending += 1;
-        if (Number(r.recoveryAttempts ?? 0) >= MAX_ADMISSION_RECOVERY_ATTEMPTS) {
-          unrecoverable += 1;
-        }
-      }
-      if (Number(r.eventDeliveryPending ?? 0) === 1) {
-        eventDeliveryPending += 1;
-      }
-    }
-    return { cleanupPending, unrecoverable, eventDeliveryPending };
+    const cleanupRow = db.sqlite.prepare(`
+      select
+        count(*) as cleanupPending,
+        coalesce(sum(case when recovery_attempts >= ? then 1 else 0 end), 0) as unrecoverable
+      from work_session_admission_reservations
+      where stage = 'cleanup_pending'
+    `).get(MAX_ADMISSION_RECOVERY_ATTEMPTS) as { cleanupPending?: number; unrecoverable?: number } | undefined;
+
+    const eventRow = db.sqlite.prepare(`
+      select count(*) as eventDeliveryPending
+      from work_session_admission_reservations
+      where event_delivery_pending = 1
+    `).get() as { eventDeliveryPending?: number } | undefined;
+
+    const inconsistentRow = db.sqlite.prepare(`
+      select
+        count(*) as inconsistent,
+        coalesce(sum(case when reconciliation_state = 'quarantined' then 1 else 0 end), 0) as quarantined
+      from work_session_admission_reservations
+      where reconciliation_state in ('inconsistent', 'quarantined')
+    `).get() as { inconsistent?: number; quarantined?: number } | undefined;
+
+    return {
+      cleanupPending: Number(cleanupRow?.cleanupPending ?? 0),
+      unrecoverable: Number(cleanupRow?.unrecoverable ?? 0),
+      eventDeliveryPending: Number(eventRow?.eventDeliveryPending ?? 0),
+      inconsistent: Number(inconsistentRow?.inconsistent ?? 0),
+      quarantined: Number(inconsistentRow?.quarantined ?? 0),
+    };
   }
 
   return {
@@ -513,36 +759,151 @@ export function createAdmissionReservationStore(db: DatabaseHandle) {
     findByOwnerMutation,
     createReservation,
     transitionReservation,
+    markReconciliationInconsistent,
     heartbeatLease,
     listRecoveryCandidates,
     claimForRecovery,
-    markEventDeliveryStatus,
+    acknowledgeAdmissionEvent,
+    recordAdmissionEventFailure,
     listPendingEventDeliveries,
     countByHealth,
   };
 }
 
+function rawRowToReservation(r: Record<string, unknown>): AdmissionReservation {
+  return rowToReservation({
+    id: String(r.id),
+    workspaceSessionId: String(r.workspace_session_id),
+    workSessionId: String(r.work_session_id),
+    originId: r.origin_id == null ? null : String(r.origin_id),
+    ownerPrincipalId: String(r.owner_principal_id),
+    ownerContextId: r.owner_context_id == null ? null : String(r.owner_context_id),
+    clientMutationId: r.client_mutation_id == null ? null : String(r.client_mutation_id),
+    requestDigest: String(r.request_digest),
+    stage: String(r.stage),
+    plannedRouteJson: String(r.planned_route_json),
+    routeId: r.route_id == null ? null : String(r.route_id),
+    reviewThreadId: r.review_thread_id == null ? null : String(r.review_thread_id),
+    expiresAt: String(r.expires_at),
+    ownerInstanceId: r.owner_instance_id == null ? null : String(r.owner_instance_id),
+    leaseToken: r.lease_token == null ? null : String(r.lease_token),
+    leaseExpiresAt: r.lease_expires_at == null ? null : String(r.lease_expires_at),
+    lastHeartbeatAt: r.last_heartbeat_at == null ? null : String(r.last_heartbeat_at),
+    revision: Number(r.revision ?? 0),
+    eventDeliveryPending: Number(r.event_delivery_pending ?? 0),
+    eventDeliveryError: r.event_delivery_error == null ? null : String(r.event_delivery_error),
+    pendingEventEnvelopeJson: r.pending_event_envelope_json == null ? null : String(r.pending_event_envelope_json),
+    pendingEventId: r.pending_event_id == null ? null : String(r.pending_event_id),
+    eventDeliveryRevision: Number(r.event_delivery_revision ?? 0),
+    reconciliationState: r.reconciliation_state == null ? "normal" : String(r.reconciliation_state),
+    reconciliationCode: r.reconciliation_code == null ? null : String(r.reconciliation_code),
+    reconciliationFirstDetectedAt: r.reconciliation_first_detected_at == null ? null : String(r.reconciliation_first_detected_at),
+    reconciliationLastDetectedAt: r.reconciliation_last_detected_at == null ? null : String(r.reconciliation_last_detected_at),
+    reconciliationResolvedAt: r.reconciliation_resolved_at == null ? null : String(r.reconciliation_resolved_at),
+    recoveryAttempts: Number(r.recovery_attempts ?? 0),
+    nextRetryAt: r.next_retry_at == null ? null : String(r.next_retry_at),
+    errorMessage: r.error_message == null ? null : String(r.error_message),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  });
+}
+
 /**
- * Fail-closed dispatcher quarantine check (K166-09, NC-22).
- * Blocks executable dispatch for any session with an unresolved `cleanup_pending`
- * or abandoned admission reservation. Tolerates missing table ONLY on positively
- * validated pre-v166 schemas.
+ * Shared fail-closed admission execution eligibility check (K166-09, K166-33).
+ *
+ * Blocks executable dispatch, outbox delivery, origin-return claims, browser
+ * turns, agent reassignment, ACP dispatch, and review-work resumption for any
+ * session whose admission reservation is:
+ *  - `reconciliation_state in ('inconsistent', 'quarantined')` -> `admission_inconsistent`
+ *  - `stage = 'cleanup_pending'` with `recovery_attempts >= MAX` -> `recovery_exhausted`
+ *  - `stage = 'cleanup_pending'` -> `cleanup_pending`
+ *  - non-terminal (`reserved | route_created | activated`) while the session is
+ *    no longer `drafting` -> `authority_unverified`
+ *
+ * Read-only inspection, owner diagnostics, and authorized repair remain allowed.
+ * Tolerates missing table ONLY on positively validated pre-v166 schemas.
+ */
+export function evaluateAdmissionExecutionEligibility(
+  db: DatabaseHandle,
+  workSessionId: string,
+): AdmissionExecutionEligibility {
+  try {
+    const rows = db.sqlite.prepare(`
+      select id, stage, reconciliation_state as reconciliationState,
+             reconciliation_code as reconciliationCode,
+             recovery_attempts as recoveryAttempts,
+             error_message as errorMessage
+        from work_session_admission_reservations
+       where work_session_id = ?
+    `).all(workSessionId) as Array<{
+      id: string;
+      stage: string;
+      reconciliationState?: string | null;
+      reconciliationCode?: string | null;
+      recoveryAttempts?: number | null;
+      errorMessage?: string | null;
+    }>;
+
+    if (rows.length === 0) return { allowed: true };
+
+    for (const row of rows) {
+      if (row.reconciliationState === "inconsistent" || row.reconciliationState === "quarantined") {
+        return {
+          allowed: false,
+          reason: "admission_inconsistent",
+          reservationId: row.id,
+          detail: `Admission reservation ${row.id} is ${row.reconciliationState} (${row.reconciliationCode ?? row.errorMessage ?? "reconciliation failed"}); authorized repair required before execution.`,
+        };
+      }
+      if (row.stage === "cleanup_pending") {
+        const attempts = Number(row.recoveryAttempts ?? 0);
+        if (attempts >= MAX_ADMISSION_RECOVERY_ATTEMPTS) {
+          return {
+            allowed: false,
+            reason: "recovery_exhausted",
+            reservationId: row.id,
+            detail: `Admission reservation ${row.id} exhausted automatic cleanup retries (${attempts}/${MAX_ADMISSION_RECOVERY_ATTEMPTS}); operator intervention required.`,
+          };
+        }
+        return {
+          allowed: false,
+          reason: "cleanup_pending",
+          reservationId: row.id,
+          detail: `Admission reservation ${row.id} has unresolved cleanup_pending state; execution blocked until recovery completes.`,
+        };
+      }
+      if (row.stage === "reserved" || row.stage === "route_created" || row.stage === "activated") {
+        const sessionRow = db.sqlite.prepare(
+          "select status from work_sessions where id = ?",
+        ).get(workSessionId) as { status?: string } | undefined;
+        if (sessionRow && sessionRow.status !== "drafting") {
+          return {
+            allowed: false,
+            reason: "authority_unverified",
+            reservationId: row.id,
+            detail: `Work session ${workSessionId} (${sessionRow.status}) has unfinalized admission reservation ${row.id} in stage "${row.stage}"; reconciliation required before execution.`,
+          };
+        }
+      }
+    }
+    return { allowed: true };
+  } catch (err) {
+    if (shouldTolerateMissingTable(db, err, "work_session_admission_reservations", 166)) {
+      return { allowed: true };
+    }
+    // Older v166 fixture DBs that haven't been migrated to v167 yet must still fail closed on real errors.
+    throw err;
+  }
+}
+
+/**
+ * Compatibility helper delegating to the unified execution eligibility decision (K166-33).
  */
 export function isSessionAdmissionCleanupPending(
   db: DatabaseHandle,
   workSessionId: string,
 ): boolean {
-  try {
-    const row = db.sqlite.prepare(
-      "select 1 from work_session_admission_reservations where work_session_id = ? and stage = 'cleanup_pending' limit 1",
-    ).get(workSessionId);
-    return Boolean(row);
-  } catch (err) {
-    if (shouldTolerateMissingTable(db, err, "work_session_admission_reservations", 166)) {
-      return false;
-    }
-    throw err;
-  }
+  return !evaluateAdmissionExecutionEligibility(db, workSessionId).allowed;
 }
 
 // Re-export cohesive admission authority modules for convenient imports.
@@ -550,10 +911,12 @@ export * from "./admission-contract.js";
 export {
   finalizeAdmission,
   reconcileExistingAdmission,
+  deliverAdmissionEventEnvelope,
   type FinalizeAdmissionInput,
   type FinalizeAdmissionResult,
   type ReconcileExistingAdmissionInput,
   type ReconcileExistingAdmissionResult,
+  type DeliverAdmissionEventOutcome,
 } from "./admission-finalization.js";
 export {
   compensateAdmissionReservation,
@@ -564,13 +927,16 @@ export {
   getAdmissionRecoveryHealth,
   recoverAbandonedAdmissionReservations,
   replayPendingAdmissionEvents,
+  repairQuarantinedAdmission,
   type AdmissionRecoveryHealth,
   type AdmissionRecoveryRunResult,
+  type RepairQuarantinedAdmissionInput,
+  type RepairQuarantinedAdmissionResult,
 } from "./admission-recovery.js";
 
 /**
  * Maintain an admission reservation's ownership lease throughout slow async
- * materialization (K166-19). Renews every `Math.max(100, floor(leaseMs / 3))`,
+ * materialization (K166-19). Renews every `Math.max(50, floor(leaseMs / 3))`,
  * aborts the AbortSignal immediately on ownership loss, exposes
  * `assertOwnership()` for boundary checks, and always clears the timer.
  */
@@ -599,35 +965,37 @@ export async function withAdmissionLease<T>(
     if (lostReason) {
       throw new Error(`admission_lease_lost: ${lostReason}`);
     }
-    const existing = opts.store.get(opts.reservationId);
-    if (!existing) {
-      markLost("reservation no longer exists");
-      throw new Error("admission_lease_lost: reservation no longer exists");
+    const check = opts.store.heartbeatLease({
+      id: opts.reservationId,
+      leaseToken: opts.leaseToken,
+      leaseMs,
+    });
+    if (!check.ok && check.code !== "terminal") {
+      markLost(`Lease heartbeat rejected (${check.code})`);
+      throw new Error(`admission_lease_lost: ${check.code}`);
     }
-    const leaseCheck = validateAdmissionLease(existing, opts.leaseToken);
-    if (!leaseCheck.ok) {
-      markLost(`${leaseCheck.code}: ${leaseCheck.message}`);
-      throw new Error(`admission_lease_lost: ${leaseCheck.code}: ${leaseCheck.message}`);
-    }
+    if (check.ok) renewals += 1;
   };
 
   const timer = setInterval(() => {
     try {
-      const hb = opts.store.heartbeatLease({
+      const check = opts.store.heartbeatLease({
         id: opts.reservationId,
         leaseToken: opts.leaseToken,
         leaseMs,
       });
-      if (!hb.ok) {
-        if (hb.code !== "terminal") {
-          markLost(`heartbeat failed (${hb.code})`);
+      if (!check.ok) {
+        if (check.code === "terminal") {
+          clearInterval(timer);
+          return;
         }
+        markLost(`Background lease heartbeat rejected (${check.code})`);
         clearInterval(timer);
         return;
       }
       renewals += 1;
     } catch (err) {
-      markLost(`heartbeat threw: ${err instanceof Error ? err.message : String(err)}`);
+      markLost(`Background lease heartbeat error (${err instanceof Error ? err.message : String(err)})`);
       clearInterval(timer);
     }
   }, intervalMs);

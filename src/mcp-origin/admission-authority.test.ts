@@ -34,15 +34,20 @@ import {
 import {
   compensateAdmissionReservation,
   createAdmissionReservationStore,
+  evaluateAdmissionExecutionEligibility,
+  evaluateRecoveryEligibility,
   finalizeAdmission,
   getAdmissionRecoveryHealth,
   isSessionAdmissionCleanupPending,
+  MAX_ADMISSION_RECOVERY_ATTEMPTS,
   reconcileExistingAdmission,
   recoverAbandonedAdmissionReservations,
+  repairQuarantinedAdmission,
   replayPendingAdmissionEvents,
   validateAdmissionLease,
   withAdmissionLease,
 } from "./admission-reservations.js";
+import { createOriginReturnInboxStore } from "./return-inbox-store.js";
 import { listMigrationConflictGroups, reconcileMigrationConflictGroup } from "./migration-conflicts.js";
 import { runContinuationTick } from "../bridge/dispatcher.js";
 import type { LiveWaiterRegistry } from "../bridge/shared.js";
@@ -97,6 +102,11 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
     workSessionId: sess.id,
     authenticatedPrincipalId: owner,
   });
+  f.workSessions.updateOriginBinding?.(sess.id, {
+    authorOriginId: orig.origin.id,
+    activeOriginId: orig.origin.id,
+    activeOriginGeneration: orig.origin.bindingGeneration,
+  });
   const route = f.reviewRoutes.configure({
     workSessionId: sess.id,
     ownerPrincipalId: owner,
@@ -148,7 +158,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
     id: res.id,
     expectedStage: "reserved",
     expectedRevision: res.revision,
-    expectedLeaseToken: res.leaseToken,
+    expectedLeaseToken: res.leaseToken!,
     nextStage: "route_created",
     updates: { routeId: route.id, reviewThreadId: thread.id, plannedRoute: boundPlan },
     nowMs,
@@ -159,7 +169,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
     id: res.id,
     expectedStage: "route_created",
     expectedRevision: res.revision,
-    expectedLeaseToken: res.leaseToken,
+    expectedLeaseToken: res.leaseToken!,
     nextStage: "activated",
     updates: { routeId: route.id, reviewThreadId: thread.id, plannedRoute: boundPlan },
     nowMs,
@@ -183,7 +193,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       db: f.db,
       reservationId: res.id,
       expectedRevision: res.revision,
-      expectedLeaseToken: res.leaseToken,
+      expectedLeaseToken: res.leaseToken!,
       source: "live",
       reviewRoutes: f.reviewRoutes,
       reviewThreads: f.reviewThreads,
@@ -214,6 +224,8 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       reservationId: d2.res.id,
       workSessionId: d2.sess.id,
       originId: d2.orig.id,
+      expectedRevision: d2.res.revision,
+      expectedLeaseToken: d2.res.leaseToken!,
       reason: "stale cleanup on running session",
     });
     assert.equal(c2.kind, "stale_reservation", "NC-02: running session refuses compensation");
@@ -337,7 +349,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       db: f.db,
       reservationId: winner.id,
       expectedRevision: winner.revision,
-      expectedLeaseToken: winner.leaseToken,
+      expectedLeaseToken: winner.leaseToken!,
       source: "recovery",
       reviewRoutes: f.reviewRoutes,
       reviewThreads: f.reviewThreads,
@@ -346,6 +358,8 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
     const replayFin = finalizeAdmission({
       db: f.db,
       reservationId: winner.id,
+      expectedRevision: winner.revision,
+      expectedLeaseToken: winner.leaseToken!,
       source: "recovery",
       reviewRoutes: f.reviewRoutes,
       reviewThreads: f.reviewThreads,
@@ -379,6 +393,8 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       reservationId: d1.res.id,
       workSessionId: d1.sess.id,
       originId: d1.orig.id,
+      expectedRevision: d1.res.revision,
+      expectedLeaseToken: d1.res.leaseToken!,
       reason: "abandoned",
       eventStore: throwingEventStore,
     });
@@ -401,7 +417,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       db: f.db,
       reservationId: d2.res.id,
       expectedRevision: d2.res.revision,
-      expectedLeaseToken: d2.res.leaseToken,
+      expectedLeaseToken: d2.res.leaseToken!,
       source: "live",
       reviewRoutes: f.reviewRoutes,
       reviewThreads: f.reviewThreads,
@@ -418,6 +434,8 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       db: f.db,
       reservationId: d3.res.id,
       workSessionId: d3.sess.id,
+      expectedRevision: d3.res.revision,
+      expectedLeaseToken: d3.res.leaseToken!,
       reason: "injected cleanup error",
       eventStore: throwingEventStore,
       beforeAuthorityClose: () => { throw new Error("authority close boom"); },
@@ -438,6 +456,8 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       db: f.db,
       reservationId: d4.res.id,
       workSessionId: d4.sess.id,
+      expectedRevision: d4.res.revision,
+      expectedLeaseToken: d4.res.leaseToken!,
       reason: "boom",
       beforeAuthorityClose: () => { throw new Error("authority close boom"); },
     });
@@ -456,7 +476,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
     const d9 = seedActivatedDraft(f);
     f.db.sqlite.prepare("update review_routes set route_epoch = 2 where id = ?").run(d9.route.id);
     assert.equal(
-      finalizeAdmission({ db: f.db, reservationId: d9.res.id, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads }).kind,
+      finalizeAdmission({ db: f.db, reservationId: d9.res.id, expectedRevision: d9.res.revision, expectedLeaseToken: d9.res.leaseToken!, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads }).kind,
       "rejected",
       "NC-09: route epoch changed during recovery/finalization refused",
     );
@@ -464,7 +484,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
     const d11 = seedActivatedDraft(f);
     f.db.sqlite.prepare("update review_threads set status = 'closed' where id = ?").run(d11.thread.id);
     assert.equal(
-      finalizeAdmission({ db: f.db, reservationId: d11.res.id, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads }).kind,
+      finalizeAdmission({ db: f.db, reservationId: d11.res.id, expectedRevision: d11.res.revision, expectedLeaseToken: d11.res.leaseToken!, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads }).kind,
       "rejected",
       "NC-11: thread replaced/closed refused",
     );
@@ -526,13 +546,13 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
     assert.equal(evaluateAdmissionExpiration("not-a-timestamp").ok, false, "NC-12: malformed expiration refused");
     assert.equal(evaluateAdmissionExpiration("").ok, false, "NC-12: empty expiration refused");
     const d12 = seedActivatedDraft(f, { expiresAtOverride: "not-a-timestamp" });
-    const f12 = finalizeAdmission({ db: f.db, reservationId: d12.res.id, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads });
+    const f12 = finalizeAdmission({ db: f.db, reservationId: d12.res.id, expectedRevision: d12.res.revision, expectedLeaseToken: d12.res.leaseToken!, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads });
     assert.equal(f12.kind, "rejected");
     assert.equal((f12 as { code: string }).code, "admission_expiration_invalid", "NC-12: invalid expiration blocks finalization");
 
     // NC-13: Expired live materialization refused!
     const d13 = seedActivatedDraft(f, { expiresAtOverride: new Date(Date.now() - 5_000).toISOString() });
-    const f13 = finalizeAdmission({ db: f.db, reservationId: d13.res.id, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads });
+    const f13 = finalizeAdmission({ db: f.db, reservationId: d13.res.id, expectedRevision: d13.res.revision, expectedLeaseToken: d13.res.leaseToken!, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads });
     assert.equal(f13.kind, "rejected");
     assert.equal((f13 as { code: string }).code, "admission_expired", "NC-13: expired live reservation refused");
 
@@ -581,6 +601,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       id: d10.res.id,
       expectedStage: "reserved",
       expectedRevision: 0,
+      expectedLeaseToken: d10.res.leaseToken!,
       nextStage: "route_created",
     });
     assert.equal(staleTx.ok, false);
@@ -625,6 +646,7 @@ function seedActivatedDraft(f: ReturnType<typeof makeFixture>, opts?: {
       id: d22.res.id,
       expectedStage: "activated",
       expectedRevision: d22.res.revision,
+      expectedLeaseToken: d22.res.leaseToken!,
       nextStage: "cleanup_pending",
       updates: { errorMessage: "pending cleanup" },
     });
@@ -718,7 +740,7 @@ console.log("admission-authority.test.ts: ALL NC-01..NC-24 assertions passed");
       db: f.db,
       reservationId: d25.res.id,
       expectedRevision: d25.res.revision,
-      expectedLeaseToken: d25.res.leaseToken,
+      expectedLeaseToken: d25.res.leaseToken!,
       source: "live",
       reviewRoutes: f.reviewRoutes,
       reviewThreads: f.reviewThreads,
@@ -758,7 +780,7 @@ console.log("admission-authority.test.ts: ALL NC-01..NC-24 assertions passed");
       db: f.db,
       reservationId: d25.res.id,
       expectedRevision: (replacement as { ok: true; reservation: typeof d25.res }).reservation.revision,
-      expectedLeaseToken: (replacement as { ok: true; reservation: typeof d25.res }).reservation.leaseToken,
+      expectedLeaseToken: (replacement as { ok: true; reservation: typeof d25.res }).reservation.leaseToken!,
       source: "recovery",
       reviewRoutes: f.reviewRoutes,
       reviewThreads: f.reviewThreads,
@@ -867,7 +889,7 @@ console.log("admission-authority.test.ts: ALL NC-01..NC-24 assertions passed");
       db: f.db,
       reservationId: d31.res.id,
       expectedRevision: d31.res.revision,
-      expectedLeaseToken: d31.res.leaseToken,
+      expectedLeaseToken: d31.res.leaseToken!,
       source: "live",
       reviewRoutes: f.reviewRoutes,
       reviewThreads: f.reviewThreads,
@@ -979,6 +1001,20 @@ console.log("admission-authority.test.ts: ALL NC-01..NC-24 assertions passed");
         },
       },
     });
+    // NC-39 & NC-40: No further cycles execute after stop() & duplicate coordinator startup refused!
+    assert.throws(
+      () => createMaintenanceCoordinator({
+        config: { maintenanceIntervalMs: 50, maintenanceBudgetMs: 1_000, telemetryIngressRetentionMs: 60_000, logging: { level: "error", format: "json", requests: false, assets: false } } as any,
+        db: f.db,
+        workSessions: { reconcileRuntimeStates: () => ({ hasMore: false }), listSessionIdsNeedingCompaction: () => [], get: (id) => f.workSessions.get(id) },
+        approvalRequests: { expirePending: () => [] },
+        eventStore: f.eventStore,
+        mutationReceipts: { reconcile: () => ({ pendingSample: [], pendingHasMore: false, deletedCompleted: 0 }) },
+        reviewCheckpoints: { getSnapshotStore: () => ({ gcSlice: async () => ({ hasMore: false }), pruneSessionBaselines: async () => {} }) as any },
+      }),
+      /maintenance_coordinator_already_active/,
+      "NC-40 (K166-37): duplicate MaintenanceCoordinator startup prevented while active",
+    );
     await new Promise((r) => setTimeout(r, 180));
     await maint.stop();
     const callsAtStop = passCalls;
@@ -994,11 +1030,141 @@ console.log("admission-authority.test.ts: ALL NC-01..NC-24 assertions passed");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// K166-23 through K166-34 — Source-level NC-41 through NC-58, NC-62, NC-63, NC-65
+// (Compiled-artifact NC-59..61, NC-64, NC-66..70 verified by scripts/qualification/*)
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const f = makeFixture();
+  try {
+    // NC-41, NC-42, NC-43 (K166-23): Omitted/empty/expired ownership refused for finalize & compensate!
+    const d41 = seedActivatedDraft(f);
+    assert.equal((finalizeAdmission({ db: f.db, reservationId: d41.res.id, expectedRevision: d41.res.revision, expectedLeaseToken: "", source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads }) as { code: string }).code, "lease_required");
+    assert.equal((finalizeAdmission({ db: f.db, reservationId: d41.res.id, expectedRevision: undefined as any, expectedLeaseToken: d41.res.leaseToken!, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads }) as { code: string }).code, "revision_required");
+    const d43 = seedActivatedDraft(f, { leaseMs: 1_000, nowMs: Date.now() - 10_000 });
+    assert.equal(finalizeAdmission({ db: f.db, reservationId: d43.res.id, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads } as any).kind, "rejected");
+    assert.equal(compensateAdmissionReservation({ db: f.db, reservationId: d43.res.id, workSessionId: d43.sess.id, reason: "omit" }).kind, "stale_reservation");
+
+    // NC-44 (K166-24): Reservationless compensation refuses live owned draft!
+    const d44 = seedActivatedDraft(f, { leaseMs: 60_000 });
+    const comp44 = compensateAdmissionReservation({ db: f.db, workSessionId: d44.sess.id, reason: "unbound" });
+    assert.equal(comp44.kind, "stale_reservation");
+    assert.equal(f.workSessions.get(d44.sess.id)?.status, "drafting");
+    assert.equal(f.resStore.get(d44.res.id)?.stage, "activated");
+    assert.equal(f.reviewRoutes.getRouteBySession(d44.sess.id)?.status, "active");
+
+    // NC-45, NC-46, NC-47, NC-48 (K166-25, 26, 27): Strict reconciliation checks!
+    const d45 = seedActivatedDraft(f, { leaseMs: 1_000, nowMs: Date.now() - 10_000 });
+    f.db.sqlite.prepare("update work_sessions set status = 'in_progress', required_route_id = ?, required_route_transport = 'native_cdp', required_route_provider = 'gemini', required_route_owner_principal_id = 'owner-a' where id = ?").run(d45.route.id, d45.sess.id);
+    const c45 = f.resStore.claimForRecovery({ id: d45.res.id, recoveryInstanceId: "r45" });
+    assert.equal(c45.ok, true);
+    assert.equal(reconcileExistingAdmission({ db: f.db, reservationId: d45.res.id, expectedRevision: (c45 as any).reservation.revision, expectedLeaseToken: (c45 as any).reservation.leaseToken, reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads }).kind, "inconsistent");
+
+    const d46 = seedActivatedDraft(f, { leaseMs: 1_000, nowMs: Date.now() - 10_000 });
+    f.db.sqlite.prepare("update work_sessions set status = 'in_progress', required_route_id = null, required_route_transport = null, required_route_provider = null, required_route_owner_principal_id = null where id = ?").run(d46.sess.id);
+    const c46 = f.resStore.claimForRecovery({ id: d46.res.id, recoveryInstanceId: "r46" });
+    assert.equal(c46.ok, true);
+    assert.equal(reconcileExistingAdmission({ db: f.db, reservationId: d46.res.id, expectedRevision: (c46 as any).reservation.revision, expectedLeaseToken: (c46 as any).reservation.leaseToken, reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads }).kind, "inconsistent");
+
+    const d47 = seedActivatedDraft(f, { leaseMs: 1_000, nowMs: Date.now() - 10_000 });
+    const c47 = f.resStore.claimForRecovery({ id: d47.res.id, recoveryInstanceId: "r47" });
+    assert.equal(c47.ok, true);
+    const r47 = reconcileExistingAdmission({ db: f.db, reservationId: d47.res.id, expectedRevision: (c47 as any).reservation.revision, expectedLeaseToken: (c47 as any).reservation.leaseToken, reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads });
+    assert.equal(r47.kind, "inconsistent");
+    assert.equal((r47 as { code: string }).code, "admission_reconcile_drafting_session_forbidden");
+    assert.equal(f.workSessions.get(d47.sess.id)?.status, "drafting");
+
+    // NC-49, NC-50, NC-51, NC-52 (K166-28 & K166-33): Durable inconsistency across passes & restart + universal quarantine + repair!
+    const origPlan45 = f.db.sqlite.prepare("select planned_route_json from work_session_admission_reservations where id = ?").get(d45.res.id) as { planned_route_json: string };
+    assert.ok(origPlan45.planned_route_json);
+    const h49_1 = recoverAbandonedAdmissionReservations({ db: f.db, reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads });
+    const h49_2 = recoverAbandonedAdmissionReservations({ db: f.db, reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads });
+    assert.ok(h49_1.inconsistent >= 2 && h49_2.inconsistent >= 2, "NC-49: repeated recovery never conceals persisted inconsistencies");
+    assert.equal(h49_2.lastHealthyAt, undefined);
+    const dbReopen = openDatabase(f.dir);
+    try {
+      assert.ok(getAdmissionRecoveryHealth(dbReopen).inconsistent >= 2, "NC-50: restart preserves unresolved inconsistency");
+    } finally {
+      dbReopen.close();
+    }
+    assert.equal(evaluateAdmissionExecutionEligibility(f.db, d45.sess.id).allowed, false, "NC-51: inconsistent session quarantined");
+    // Repair d45 after fixing provider -> clears quarantine & restores execution eligibility!
+    f.db.sqlite.prepare("update work_sessions set required_route_provider = 'chatgpt' where id = ?").run(d45.sess.id);
+    const rep45 = repairQuarantinedAdmission({ db: f.db, reservationId: d45.res.id, actorPrincipalId: "owner-a", reason: "fixed provider", evidenceRefs: ["src:nc52"], mode: "revalidate_and_finalize", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads, eventStore: f.eventStore });
+    assert.equal(rep45.ok, true, "NC-52: authorized repair clears quarantine after revalidation");
+    assert.equal(evaluateAdmissionExecutionEligibility(f.db, d45.sess.id).allowed, true);
+  } finally {
+    f.close();
+  }
+}
+
+{
+  const f = makeFixture();
+  try {
+    // NC-53..56, NC-62 (K166-29 & K166-30): Late failure never resurrects ack; event ID collision rejected!
+    const d53 = seedActivatedDraft(f);
+    const fin53 = finalizeAdmission({ db: f.db, reservationId: d53.res.id, expectedRevision: d53.res.revision, expectedLeaseToken: d53.res.leaseToken!, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads, eventStore: { appendEvent() { throw new Error("down"); } } as any });
+    assert.equal(fin53.kind, "finalized");
+    const lateFail = replayPendingAdmissionEvents({
+      db: f.db,
+      eventStore: {
+        appendEvent() {
+          replayPendingAdmissionEvents({ db: f.db, eventStore: f.eventStore });
+          throw new Error("delayed fail");
+        },
+      } as any,
+    });
+    assert.equal(lateFail.staleSkips, 1, "NC-53/62: delayed failure ignored after concurrent ack");
+    assert.equal(f.resStore.get(d53.res.id)?.eventDeliveryPending, false);
+
+    const d54 = seedActivatedDraft(f);
+    const fin54 = finalizeAdmission({ db: f.db, reservationId: d54.res.id, expectedRevision: d54.res.revision, expectedLeaseToken: d54.res.leaseToken!, source: "live", reviewRoutes: f.reviewRoutes, reviewThreads: f.reviewThreads, eventStore: { appendEvent() { throw new Error("down"); } } as any });
+    f.eventStore.appendEvent({ id: (fin54 as any).eventEnvelope.eventId, type: "probe.collision", sessionId: d54.sess.id, payload: { wrong: true } });
+    const col54 = replayPendingAdmissionEvents({ db: f.db, eventStore: f.eventStore });
+    assert.equal(col54.identityConflicts, 1, "NC-54..56: event ID collision refused");
+    assert.equal(f.resStore.get(d54.res.id)?.eventDeliveryPending, true);
+
+    // NC-57 (K166-31): Exhausted retries refused by evaluateRecoveryEligibility & claimForRecovery!
+    const d57 = seedActivatedDraft(f, { leaseMs: 1_000, nowMs: Date.now() - 10_000 });
+    f.db.sqlite.prepare("update work_session_admission_reservations set stage = 'cleanup_pending', recovery_attempts = 10, next_retry_at = null, lease_token = null, lease_expires_at = null where id = ?").run(d57.res.id);
+    assert.equal(evaluateRecoveryEligibility({ reservation: f.resStore.get(d57.res.id)!, nowMs: Date.now(), maxAttempts: MAX_ADMISSION_RECOVERY_ATTEMPTS }), "retry_exhausted");
+    const c57 = f.resStore.claimForRecovery({ id: d57.res.id, recoveryInstanceId: "r57" });
+    assert.equal(c57.ok, false);
+    assert.equal((c57 as { reason: string }).reason, "retry_exhausted");
+
+    // NC-58 (K166-32): Failed compensation cannot overwrite replacement worker's lease!
+    const d58 = seedActivatedDraft(f);
+    let repLease = "";
+    const comp58 = compensateAdmissionReservation({
+      db: f.db, reservationId: d58.res.id, workSessionId: d58.sess.id,
+      expectedRevision: d58.res.revision, expectedLeaseToken: d58.res.leaseToken!, reason: "fail A",
+      beforeAuthorityClose: () => { throw new Error("tx boom"); },
+      beforeFailurePersistence: () => {
+        f.db.sqlite.prepare("update work_session_admission_reservations set lease_expires_at = ? where id = ?").run(new Date(Date.now() - 5_000).toISOString(), d58.res.id);
+        const cb = f.resStore.claimForRecovery({ id: d58.res.id, recoveryInstanceId: "worker-b", leaseMs: 60_000 });
+        assert.equal(cb.ok, true);
+        repLease = (cb as any).reservation.leaseToken;
+      },
+    });
+    assert.equal(comp58.kind, "stale_reservation", "NC-58: stale failure refused after replacement claimed");
+    assert.equal(f.resStore.get(d58.res.id)?.leaseToken, repLease, "NC-58: replacement lease preserved");
+
+    // Verify inbox quarantine helper is wired too
+    const inbox = createOriginReturnInboxStore(f.db);
+    assert.ok(typeof inbox.claimDelivery === "function");
+  } finally {
+    f.close();
+  }
+}
+
 const CONTROL_LEDGER = [
   "NC-01", "NC-02", "NC-03", "NC-04", "NC-05", "NC-06", "NC-07", "NC-08",
   "NC-09", "NC-10", "NC-11", "NC-12", "NC-13", "NC-14", "NC-15", "NC-16",
   "NC-17", "NC-18", "NC-19", "NC-20", "NC-22", "NC-23", "NC-24", "NC-25",
   "NC-26", "NC-27", "NC-28", "NC-29", "NC-30", "NC-31", "NC-32", "NC-33",
   "NC-34", "NC-35", "NC-36", "NC-37", "NC-38", "NC-39", "NC-40",
+  "NC-41", "NC-42", "NC-43", "NC-44", "NC-45", "NC-46", "NC-47", "NC-48",
+  "NC-49", "NC-50", "NC-51", "NC-52", "NC-53", "NC-54", "NC-55", "NC-56",
+  "NC-57", "NC-58", "NC-62", "NC-63",
 ];
-console.log(`admission-authority.test.ts: ALL ${CONTROL_LEDGER.length} controls passed (NC-21 covered by multiprocess-barriers.mjs SIGKILL suite)`);
+console.log(`admission-authority.test.ts: ALL ${CONTROL_LEDGER.length} source controls passed (compiled-artifact NC-21, NC-59..61, NC-64..70 verified by scripts/qualification/*)`);

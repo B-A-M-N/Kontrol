@@ -8,7 +8,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { assertWebUiAutomationMutationAllowed } from "./app-tool.js";
 import { registerSessionTools } from "./session-tools.js";
-import { registerReviewTools } from "./review-tools.js";
+import { registerReviewProvenanceTools, registerReviewTools } from "./review-tools.js";
 import { registerEventTools } from "./event-tools.js";
 import { registerContinuationTools } from "./continuation-tools.js";
 import { registerMissionTools } from "./mission-tools.js";
@@ -94,6 +94,7 @@ export function registerBridgeToolsBack(server: McpServer, config: BridgeConfig)
   registerParticipantTools(guarded, config);
   registerInvocationReviewerTools(guarded, config);
   registerOriginOperatorTools(guarded, config);
+  registerReviewProvenanceTools(guarded, config);
 }
 
 export function registerBridgeTools(server: McpServer, config: BridgeConfig): void {

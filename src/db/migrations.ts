@@ -189,6 +189,7 @@ const migrations: Migration[] = [
   { version: 164, name: "work-session-execution-bindings", up: migrateWorkSessionExecutionBindings },
   { version: 165, name: "enforced-mcp-review-origins-and-return-inbox", up: migrateEnforcedMcpReviewOriginsAndReturnInbox },
   { version: 166, name: "enforced-mcp-review-recovery-intents-and-reconciliation", up: migrateEnforcedMcpReviewRecoveryIntentsAndReconciliation },
+  { version: 167, name: "admission-reconciliation-quarantine-and-event-fencing", up: migrateAdmissionReconciliationQuarantineAndEventFencing },
 ];
 
 // K-REV-028A: the credential-rotation fence of the REQUESTER captured when
@@ -4414,5 +4415,55 @@ function migrateEnforcedMcpReviewRecoveryIntentsAndReconciliation(sqlite: Databa
     create unique index if not exists continuations_review_id_unique
       on continuations(review_id)
       where migration_conflict_group is null;
+  `);
+}
+
+/**
+ * Schema v167 (K166-28, K166-29, K166-33, K166-34):
+ * - Persists durable admission reconciliation/quarantine state independently of
+ *   transient ownership leases (`reconciliation_state`, `reconciliation_code`,
+ *   first/last detection and resolution timestamps).
+ * - Adds atomic conditional event-delivery fencing columns (`pending_event_id`,
+ *   `event_delivery_revision`) so late delivery failures can never resurrect
+ *   already-acknowledged event deliveries.
+ * - Adds targeted composite indexes for SQL-side health aggregation and bounded
+ *   fair recovery scheduling.
+ */
+function migrateAdmissionReconciliationQuarantineAndEventFencing(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "pending_event_id", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "event_delivery_revision", "integer not null default 0");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "reconciliation_state", "text not null default 'normal'");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "reconciliation_code", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "reconciliation_first_detected_at", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "reconciliation_last_detected_at", "text");
+  addColumnIfMissing(sqlite, "work_session_admission_reservations", "reconciliation_resolved_at", "text");
+
+  // Backfill `pending_event_id` for any existing pending envelope rows.
+  const pendingRows = sqlite.prepare(`
+    select id, pending_event_envelope_json as envelopeJson
+      from work_session_admission_reservations
+     where event_delivery_pending = 1
+       and pending_event_id is null
+       and pending_event_envelope_json is not null
+  `).all() as Array<{ id: string; envelopeJson: string }>;
+  const updatePendingId = sqlite.prepare(
+    "update work_session_admission_reservations set pending_event_id = ? where id = ? and pending_event_id is null",
+  );
+  for (const row of pendingRows) {
+    try {
+      const parsed = JSON.parse(row.envelopeJson) as { eventId?: unknown };
+      if (typeof parsed?.eventId === "string" && parsed.eventId.length > 0) {
+        updatePendingId.run(parsed.eventId, row.id);
+      }
+    } catch { /* corrupt envelope stays visible to replay health */ }
+  }
+
+  sqlite.exec(`
+    create index if not exists ws_admission_reservations_recovery_idx
+      on work_session_admission_reservations(stage, reconciliation_state, recovery_attempts, updated_at, id);
+    create index if not exists ws_admission_reservations_reconcile_idx
+      on work_session_admission_reservations(reconciliation_state, stage);
+    create index if not exists ws_admission_reservations_event_pending_idx
+      on work_session_admission_reservations(event_delivery_pending, stage, updated_at, id);
   `);
 }

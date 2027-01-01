@@ -1,40 +1,145 @@
 /**
- * Single authoritative atomic admission finalization & running-session
- * reconciliation (K166-03, K166-04, K166-07, K166-08, K166-15, K166-16, K166-17, K166-18).
- *
- * Guarantees:
- * - Validates lease token AND `leaseExpiresAt > nowMs` strictly inside the
- *   immediate SQLite transaction (K166-15).
- * - Persists the canonical `AdmissionEventEnvelope` with `event_delivery_pending=1`
- *   INSIDE the same commit transaction as the state transition (K166-17, K166-18),
- *   eliminating the crash window between commit and notification.
- * - `reconcileExistingAdmission()` validates running/terminal sessions against
- *   the persisted plan, route, thread, and session columns — NEVER certifying a
- *   corrupt/mismatched admission as `finalized` and NEVER destroying a live
- *   session's authority (K166-16).
+ * Single authoritative atomic admission finalization, existing-session
+ * reconciliation, and conflict-verified event publication
+ * (K166-03, K166-04, K166-07, K166-08, K166-15..18, K166-23, K166-25..30, K166-34D).
  */
 import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { workSessions } from "../db/schema.js";
-import type { EventStore } from "../event-log.js";
+import { canonicalEventJson, type EventStore } from "../event-log.js";
 import type { ReviewRouteStore } from "../review-handoff/route-store.js";
 import type { ReviewThreadStore } from "../review-thread/thread-store.js";
+import type { WorkSessionStatus } from "../work-sessions/types.js";
 import {
   evaluateAdmissionExpiration,
-  validateAdmissionLease,
+  validateAdmissionOwnership,
   validateLiveRouteAgainstPlannedContract,
+  validateSessionAdmissionBinding,
   type AdmissionEventEnvelope,
+  type AdmissionMutationAuthority,
 } from "./admission-contract.js";
 import {
   createAdmissionReservationStore,
   type AdmissionReservation,
 } from "./admission-reservations.js";
 
-export interface FinalizeAdmissionInput {
+export type DeliverAdmissionEventOutcome =
+  | { kind: "delivered"; outcome: "inserted" | "identical_replay"; staleAck?: boolean }
+  | { kind: "identity_conflict"; message: string; mismatchFields: string[]; staleFailure?: boolean }
+  | { kind: "failed"; error: string; staleFailure?: boolean };
+
+/**
+ * Shared authoritative event delivery & atomic conditional acknowledgement (K166-29, K166-30).
+ *
+ * - Uses `eventStore.appendAuthoritativeEvent` when available; when a mock store
+ *   only provides `appendEvent`, verifies the returned event's `id`, `type`,
+ *   `sessionId`, and canonical payload before acknowledging.
+ * - Acknowledges via conditional `(reservationId, eventId, expectedDeliveryRevision)`
+ *   SQLite update; a late failure NEVER resurrects an already-acknowledged event.
+ */
+export function deliverAdmissionEventEnvelope(input: {
+  store: ReturnType<typeof createAdmissionReservationStore>;
+  eventStore: EventStore | undefined;
+  envelope: AdmissionEventEnvelope;
+  expectedDeliveryRevision: number;
+  afterCommitBeforeEvent?: () => void;
+  afterEventAppendBeforeAck?: () => void;
+  beforeFailureRecord?: () => void;
+}): DeliverAdmissionEventOutcome {
+  const { store, eventStore, envelope, expectedDeliveryRevision } = input;
+  if (!eventStore) {
+    return { kind: "failed", error: "eventStore unavailable" };
+  }
+  try {
+    input.afterCommitBeforeEvent?.();
+    let appendOutcome: "inserted" | "identical_replay" = "inserted";
+    if (typeof eventStore.appendAuthoritativeEvent === "function") {
+      const res = eventStore.appendAuthoritativeEvent({
+        id: envelope.eventId,
+        type: envelope.eventType,
+        sessionId: envelope.workSessionId,
+        payload: envelope.payload,
+      });
+      if (res.outcome === "identity_conflict") {
+        input.beforeFailureRecord?.();
+        const rec = store.recordAdmissionEventFailure({
+          reservationId: envelope.reservationId,
+          eventId: envelope.eventId,
+          expectedDeliveryRevision,
+          error: `event_identity_conflict: ${res.message}`,
+        });
+        return {
+          kind: "identity_conflict",
+          message: res.message,
+          mismatchFields: res.mismatchFields,
+          staleFailure: !rec.ok,
+        };
+      }
+      appendOutcome = res.outcome;
+    } else {
+      const returned = eventStore.appendEvent({
+        id: envelope.eventId,
+        type: envelope.eventType,
+        sessionId: envelope.workSessionId,
+        payload: envelope.payload,
+      });
+      if (returned) {
+        const mismatchFields: string[] = [];
+        if (returned.id !== envelope.eventId) mismatchFields.push("id");
+        if (returned.type !== envelope.eventType) mismatchFields.push("type");
+        if (returned.sessionId !== envelope.workSessionId) mismatchFields.push("sessionId");
+        if (canonicalEventJson(returned.payload) !== canonicalEventJson(envelope.payload)) {
+          mismatchFields.push("payload");
+        }
+        if (mismatchFields.length > 0) {
+          const message = `Event ID "${envelope.eventId}" returned conflicting ${mismatchFields.join(", ")}.`;
+          input.beforeFailureRecord?.();
+          const rec = store.recordAdmissionEventFailure({
+            reservationId: envelope.reservationId,
+            eventId: envelope.eventId,
+            expectedDeliveryRevision,
+            error: `event_identity_conflict: ${message}`,
+          });
+          return {
+            kind: "identity_conflict",
+            message,
+            mismatchFields,
+            staleFailure: !rec.ok,
+          };
+        }
+      }
+    }
+
+    input.afterEventAppendBeforeAck?.();
+    const ack = store.acknowledgeAdmissionEvent({
+      reservationId: envelope.reservationId,
+      eventId: envelope.eventId,
+      expectedDeliveryRevision,
+    });
+    return {
+      kind: "delivered",
+      outcome: appendOutcome,
+      staleAck: !ack.ok,
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    input.beforeFailureRecord?.();
+    let staleFailure = false;
+    try {
+      const rec = store.recordAdmissionEventFailure({
+        reservationId: envelope.reservationId,
+        eventId: envelope.eventId,
+        expectedDeliveryRevision,
+        error: errMsg,
+      });
+      staleFailure = !rec.ok;
+    } catch { /* authoritative business commit & pending envelope remain intact */ }
+    return { kind: "failed", error: errMsg, staleFailure };
+  }
+}
+
+export interface FinalizeAdmissionInput extends AdmissionMutationAuthority {
   db: DatabaseHandle;
-  reservationId: string;
-  expectedRevision?: number;
-  expectedLeaseToken?: string;
   source: "live" | "recovery";
   reviewRoutes?: ReviewRouteStore;
   reviewThreads?: ReviewThreadStore;
@@ -44,6 +149,8 @@ export interface FinalizeAdmissionInput {
   beforeFinalizationCommit?: () => void;
   /** Optional fault-injection hook executed immediately after commit and before event publication. */
   afterCommitBeforeEvent?: () => void;
+  /** Optional fault-injection hook executed immediately after event append and before acknowledgement. */
+  afterEventAppendBeforeAck?: () => void;
 }
 
 export type FinalizeAdmissionResult =
@@ -76,37 +183,8 @@ class FinalizationRollbackError extends Error {
   }
 }
 
-function publishCommittedEnvelope(
-  store: ReturnType<typeof createAdmissionReservationStore>,
-  eventStore: EventStore | undefined,
-  envelope: AdmissionEventEnvelope,
-  afterCommitBeforeEvent?: () => void,
-): boolean {
-  let eventDeliveryPending = true;
-  if (!eventStore) return eventDeliveryPending;
-  try {
-    afterCommitBeforeEvent?.();
-    eventStore.appendEvent({
-      id: envelope.eventId,
-      type: envelope.eventType,
-      sessionId: envelope.workSessionId,
-      payload: envelope.payload,
-    });
-    store.markEventDeliveryStatus(envelope.reservationId, false, null, envelope.eventId);
-    eventDeliveryPending = false;
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    try {
-      store.markEventDeliveryStatus(envelope.reservationId, true, errMsg, envelope.eventId);
-    } catch { /* authoritative business commit & pending envelope remain intact */ }
-  }
-  return eventDeliveryPending;
-}
-
 export function finalizeAdmission(input: FinalizeAdmissionInput): FinalizeAdmissionResult {
   const store = createAdmissionReservationStore(input.db);
-  const nowMs = input.nowMs ?? Date.now();
-  const nowIso = new Date(nowMs).toISOString();
 
   let committed:
     | {
@@ -115,16 +193,22 @@ export function finalizeAdmission(input: FinalizeAdmissionInput): FinalizeAdmiss
         routeId: string;
         reviewThreadId?: string;
         envelope: AdmissionEventEnvelope;
+        deliveryRevision: number;
       }
     | { kind: "already_finalized"; reservation: AdmissionReservation };
 
   try {
     committed = input.db.sqlite.transaction(() => {
+      // K166-34D: Resolve effective wall-clock time AFTER acquiring the SQLite write lock.
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
       // 1. Reload reservation inside the immediate transaction.
       const res = store.get(input.reservationId);
       if (!res) {
         throw new FinalizationRollbackError("admission_not_found", `Admission reservation ${input.reservationId} not found.`);
       }
+      // Preserve terminal idempotency without requiring the now-cleared lease.
       if (res.stage === "finalized") {
         return { kind: "already_finalized" as const, reservation: res };
       }
@@ -135,19 +219,17 @@ export function finalizeAdmission(input: FinalizeAdmissionInput): FinalizeAdmiss
           res,
         );
       }
-      // 2. Verify revision AND live unexpired ownership lease (K166-15).
-      if (input.expectedRevision !== undefined && res.revision !== input.expectedRevision) {
-        throw new FinalizationRollbackError(
-          "admission_cas_conflict",
-          `Reservation ${res.id} revision mismatch (expected ${input.expectedRevision}, actual ${res.revision}).`,
-          res,
-        );
-      }
-      if (input.expectedLeaseToken !== undefined) {
-        const leaseCheck = validateAdmissionLease(res, input.expectedLeaseToken, nowMs);
-        if (!leaseCheck.ok) {
-          throw new FinalizationRollbackError(leaseCheck.code, leaseCheck.message, res);
-        }
+      // 2. K166-23: Mandatory ownership authority (revision + non-empty unexpired lease token).
+      const ownership = validateAdmissionOwnership(
+        res,
+        {
+          expectedRevision: (input as Partial<FinalizeAdmissionInput>).expectedRevision,
+          expectedLeaseToken: (input as Partial<FinalizeAdmissionInput>).expectedLeaseToken,
+        },
+        nowMs,
+      );
+      if (!ownership.ok) {
+        throw new FinalizationRollbackError(ownership.code, ownership.message, res);
       }
       // 3. Validate admission TTL strictly (rejects malformed/NaN timestamps & expired rows).
       const exp = evaluateAdmissionExpiration(res.expiresAt, nowMs);
@@ -232,8 +314,8 @@ export function finalizeAdmission(input: FinalizeAdmissionInput): FinalizeAdmiss
         );
       }
 
-      // 10. Persist canonical event envelope + `eventDeliveryPending=1` ATOMICALLY
-      //     inside the same commit transaction (K166-17, K166-18).
+      // 10. Persist canonical event envelope + `eventDeliveryPending=1` + `pendingEventId`
+      //     + incremented `eventDeliveryRevision` ATOMICALLY inside commit tx (K166-17, 18, 29).
       const nextRev = res.revision + 1;
       const eventType = input.source === "recovery"
         ? "admission.reservation.resumed"
@@ -259,7 +341,7 @@ export function finalizeAdmission(input: FinalizeAdmissionInput): FinalizeAdmiss
         id: res.id,
         expectedStage: "activated",
         expectedRevision: res.revision,
-        ...(input.expectedLeaseToken !== undefined ? { expectedLeaseToken: input.expectedLeaseToken } : {}),
+        expectedLeaseToken: input.expectedLeaseToken,
         nextStage: "finalized",
         updates: {
           routeId: liveRoute!.id,
@@ -270,6 +352,8 @@ export function finalizeAdmission(input: FinalizeAdmissionInput): FinalizeAdmiss
           eventDeliveryPending: true,
           eventDeliveryError: null,
           pendingEventEnvelope: envelope,
+          reconciliationState: "normal",
+          reconciliationCode: null,
         },
         nowMs,
       });
@@ -283,6 +367,7 @@ export function finalizeAdmission(input: FinalizeAdmissionInput): FinalizeAdmiss
         routeId: liveRoute!.id,
         ...(liveThread ? { reviewThreadId: liveThread.id } : {}),
         envelope,
+        deliveryRevision: transitioned.reservation.eventDeliveryRevision,
       };
     }).immediate();
   } catch (err) {
@@ -306,29 +391,29 @@ export function finalizeAdmission(input: FinalizeAdmissionInput): FinalizeAdmiss
     return committed;
   }
 
-  // 11. Publish exact canonical envelope outside the transaction; clear pending flag on success.
-  const eventDeliveryPending = publishCommittedEnvelope(
+  // 11. Publish exact canonical envelope outside the transaction; acknowledge atomically on verified delivery.
+  const delivered = deliverAdmissionEventEnvelope({
     store,
-    input.eventStore,
-    committed.envelope,
-    input.afterCommitBeforeEvent,
-  );
+    eventStore: input.eventStore,
+    envelope: committed.envelope,
+    expectedDeliveryRevision: committed.deliveryRevision,
+    afterCommitBeforeEvent: input.afterCommitBeforeEvent,
+    afterEventAppendBeforeAck: input.afterEventAppendBeforeAck,
+  });
 
+  const latest = store.get(committed.reservation.id) ?? committed.reservation;
   return {
     kind: "finalized",
-    reservation: store.get(committed.reservation.id) ?? committed.reservation,
+    reservation: latest,
     routeId: committed.routeId,
     ...(committed.reviewThreadId ? { reviewThreadId: committed.reviewThreadId } : {}),
     eventEnvelope: committed.envelope,
-    eventDeliveryPending,
+    eventDeliveryPending: delivered.kind !== "delivered" || latest.eventDeliveryPending,
   };
 }
 
-export interface ReconcileExistingAdmissionInput {
+export interface ReconcileExistingAdmissionInput extends AdmissionMutationAuthority {
   db: DatabaseHandle;
-  reservationId: string;
-  expectedRevision: number;
-  expectedLeaseToken: string;
   reviewRoutes?: ReviewRouteStore;
   reviewThreads?: ReviewThreadStore;
   eventStore?: EventStore;
@@ -343,6 +428,10 @@ export type ReconcileExistingAdmissionResult =
       eventDeliveryPending: boolean;
     }
   | {
+      kind: "already_finalized";
+      reservation: AdmissionReservation;
+    }
+  | {
       kind: "inconsistent";
       code: string;
       message: string;
@@ -352,21 +441,27 @@ export type ReconcileExistingAdmissionResult =
 /**
  * Authoritative reconciliation for an already-running / non-drafting session
  * whose admission reservation is still in `activated` (or another non-terminal
- * stage) (K166-16, NC-28, NC-29, NC-30).
+ * stage) (K166-16, K166-23, K166-25, K166-26, K166-27, K166-28, K166-34D).
  *
- * NEVER certifies corrupt, mismatched, or unauthorized admissions as `finalized`.
- * NEVER destroys a running session's authority when reconciliation fails.
+ * - NEVER accepts missing/null or mismatched required route columns (`id`,
+ *   `transport`, `provider`, `ownerPrincipalId`).
+ * - NEVER finalizes a `drafting` session (refuses without mutating).
+ * - Persists unresolved inconsistencies durably in `reconciliation_state`
+ *   independently of temporary lease ownership so repeated recovery and restart
+ *   cannot conceal corruption.
  */
 export function reconcileExistingAdmission(
   input: ReconcileExistingAdmissionInput,
 ): ReconcileExistingAdmissionResult {
   const store = createAdmissionReservationStore(input.db);
-  const nowMs = input.nowMs ?? Date.now();
-  const nowIso = new Date(nowMs).toISOString();
 
   const txResult = input.db.sqlite.transaction(():
-    | { kind: "reconciled"; reservation: AdmissionReservation; envelope: AdmissionEventEnvelope }
+    | { kind: "reconciled"; reservation: AdmissionReservation; envelope: AdmissionEventEnvelope; deliveryRevision: number }
+    | { kind: "already_finalized"; reservation: AdmissionReservation }
     | { kind: "inconsistent"; code: string; message: string; reservation?: AdmissionReservation } => {
+    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
     const res = store.get(input.reservationId);
     if (!res) {
       return {
@@ -375,42 +470,58 @@ export function reconcileExistingAdmission(
         message: `Admission reservation ${input.reservationId} not found during reconciliation.`,
       };
     }
+    if (res.stage === "finalized" && (res.reconciliationState === "normal" || res.reconciliationState === "resolved")) {
+      return { kind: "already_finalized", reservation: res };
+    }
+    // K166-23: Ownership authority is mandatory before any reconciliation mutation.
+    const ownership = validateAdmissionOwnership(
+      res,
+      {
+        expectedRevision: (input as Partial<ReconcileExistingAdmissionInput>).expectedRevision,
+        expectedLeaseToken: (input as Partial<ReconcileExistingAdmissionInput>).expectedLeaseToken,
+      },
+      nowMs,
+    );
+    if (!ownership.ok) {
+      return {
+        kind: "inconsistent",
+        code: ownership.code,
+        message: ownership.message,
+        reservation: res,
+      };
+    }
+
+    const persistInconsistent = (code: string, message: string, quarantine = false) => {
+      const marked = store.markReconciliationInconsistent({
+        id: res.id,
+        expectedRevision: res.revision,
+        expectedLeaseToken: input.expectedLeaseToken,
+        code,
+        message,
+        quarantine,
+        clearLease: true,
+        nowMs,
+      });
+      return {
+        kind: "inconsistent" as const,
+        code,
+        message,
+        reservation: marked.ok ? marked.reservation : (store.get(res.id) ?? res),
+      };
+    };
+
     if (res.stage !== "activated") {
-      return {
-        kind: "inconsistent",
-        code: "admission_non_activated_running_session",
-        message: `Non-drafting session ${res.workSessionId} has reservation ${res.id} in unexpected stage "${res.stage}".`,
-        reservation: res,
-      };
+      return persistInconsistent(
+        "admission_non_activated_running_session",
+        `Non-drafting session ${res.workSessionId} has reservation ${res.id} in unexpected stage "${res.stage}".`,
+        true,
+      );
     }
-    const leaseCheck = validateAdmissionLease(res, input.expectedLeaseToken, nowMs);
-    if (!leaseCheck.ok) {
-      return {
-        kind: "inconsistent",
-        code: leaseCheck.code,
-        message: leaseCheck.message,
-        reservation: res,
-      };
-    }
-    if (res.revision !== input.expectedRevision) {
-      return {
-        kind: "inconsistent",
-        code: "admission_cas_conflict",
-        message: `Reservation ${res.id} revision changed during reconciliation (expected ${input.expectedRevision}, actual ${res.revision}).`,
-        reservation: res,
-      };
-    }
+
     if (!res.plannedRoute) {
-      const msg = `Corrupt/invalid persisted admission plan (${res.planInvalidCode ?? "unknown"}): ${res.planInvalidMessage ?? "cannot validate"}.`;
-      input.db.sqlite.prepare(
-        "update work_session_admission_reservations set error_message = ?, updated_at = ? where id = ? and revision = ?",
-      ).run(`inconsistent: ${msg}`, nowIso, res.id, res.revision);
-      return {
-        kind: "inconsistent",
-        code: res.planInvalidCode ?? "admission_plan_invalid",
-        message: msg,
-        reservation: store.get(res.id) ?? res,
-      };
+      const code = res.planInvalidCode ?? "admission_plan_invalid";
+      const msg = `Corrupt/invalid persisted admission plan (${code}): ${res.planInvalidMessage ?? "cannot validate"}.`;
+      return persistInconsistent(code, msg, true);
     }
 
     const sessionRow = input.db.sqlite.prepare(`
@@ -418,79 +529,48 @@ export function reconcileExistingAdmission(
              required_route_id as requiredRouteId,
              required_route_transport as requiredRouteTransport,
              required_route_provider as requiredRouteProvider,
-             required_route_owner_principal_id as requiredRouteOwnerPrincipalId
+             required_route_owner_principal_id as requiredRouteOwnerPrincipalId,
+             author_origin_id as authorOriginId,
+             active_origin_id as activeOriginId
         from work_sessions
        where id = ?
     `).get(res.workSessionId) as {
       id: string;
       workspaceSessionId: string;
-      status: string;
+      status: WorkSessionStatus;
       requiredRouteId?: string | null;
       requiredRouteTransport?: string | null;
       requiredRouteProvider?: string | null;
       requiredRouteOwnerPrincipalId?: string | null;
+      authorOriginId?: string | null;
+      activeOriginId?: string | null;
     } | undefined;
-
-    if (!sessionRow) {
-      return {
-        kind: "inconsistent",
-        code: "admission_session_missing",
-        message: `Orphaned reservation ${res.id}: work session ${res.workSessionId} no longer exists.`,
-        reservation: res,
-      };
-    }
-    if (sessionRow.workspaceSessionId !== res.workspaceSessionId) {
-      return {
-        kind: "inconsistent",
-        code: "admission_workspace_mismatch",
-        message: `Reservation ${res.id} workspace ${res.workspaceSessionId} does not match session workspace ${sessionRow.workspaceSessionId}.`,
-        reservation: res,
-      };
-    }
 
     const liveRoute = input.reviewRoutes?.getRouteBySession(res.workSessionId);
     const liveThread = liveRoute && input.reviewThreads
       ? input.reviewThreads.getForRoute(liveRoute.id, liveRoute.routeEpoch)
       : undefined;
 
-    const planCheck = validateLiveRouteAgainstPlannedContract({
-      plan: res.plannedRoute,
+    // K166-25, K166-26, K166-27: Single shared session/route/plan/lifecycle validator!
+    const binding = validateSessionAdmissionBinding({
+      session: sessionRow,
+      reservation: res,
+      plannedRoute: res.plannedRoute,
       liveRoute,
       liveThread,
-      expectedWorkSessionId: res.workSessionId,
-      expectedRouteId: res.routeId,
-      expectedThreadId: res.reviewThreadId,
-      requireConcreteIdentity: true,
       db: input.db,
     });
-    if (!planCheck.ok) {
-      input.db.sqlite.prepare(
-        "update work_session_admission_reservations set error_message = ?, updated_at = ? where id = ? and revision = ?",
-      ).run(`inconsistent: ${planCheck.code}: ${planCheck.message}`, nowIso, res.id, res.revision);
-      return {
-        kind: "inconsistent",
-        code: planCheck.code,
-        message: planCheck.message,
-        reservation: store.get(res.id) ?? res,
-      };
-    }
-
-    // Verify required_route_* columns stored on the running session agree with the route.
-    if (
-      (sessionRow.requiredRouteId && sessionRow.requiredRouteId !== liveRoute!.id)
-      || (sessionRow.requiredRouteTransport && sessionRow.requiredRouteTransport !== liveRoute!.deliveryTransport)
-      || (sessionRow.requiredRouteOwnerPrincipalId && sessionRow.requiredRouteOwnerPrincipalId !== liveRoute!.ownerPrincipalId)
-    ) {
-      const msg = `Session ${sessionRow.id} required_route_* columns do not match active route ${liveRoute!.id}.`;
-      input.db.sqlite.prepare(
-        "update work_session_admission_reservations set error_message = ?, updated_at = ? where id = ? and revision = ?",
-      ).run(`inconsistent: ${msg}`, nowIso, res.id, res.revision);
-      return {
-        kind: "inconsistent",
-        code: "admission_session_route_column_mismatch",
-        message: msg,
-        reservation: store.get(res.id) ?? res,
-      };
+    if (!binding.ok) {
+      if (binding.quarantine === false) {
+        // E.g. drafting session passed directly to reconcileExistingAdmission: refuse cleanly with ZERO mutation!
+        return {
+          kind: "inconsistent",
+          code: binding.code,
+          message: binding.message,
+          reservation: res,
+        };
+      }
+      return persistInconsistent(binding.code, binding.message, true);
     }
 
     const nextRev = res.revision + 1;
@@ -505,7 +585,8 @@ export function reconcileExistingAdmission(
         reservationId: res.id,
         routeId: liveRoute!.id,
         ...(liveThread ? { reviewThreadId: liveThread.id } : {}),
-        sessionStatus: sessionRow.status,
+        sessionStatus: sessionRow!.status,
+        lifecycleKind: binding.lifecycleKind,
         reservationRevision: nextRev,
         occurredAt: nowIso,
       },
@@ -526,6 +607,9 @@ export function reconcileExistingAdmission(
         eventDeliveryPending: true,
         eventDeliveryError: null,
         pendingEventEnvelope: envelope,
+        reconciliationState: res.reconciliationState === "normal" ? "normal" : "resolved",
+        reconciliationCode: null,
+        ...(res.reconciliationState !== "normal" ? { reconciliationResolvedAt: nowIso } : {}),
       },
       nowMs,
     });
@@ -537,21 +621,29 @@ export function reconcileExistingAdmission(
         reservation: res,
       };
     }
-    return { kind: "reconciled", reservation: transitioned.reservation, envelope };
+    return {
+      kind: "reconciled",
+      reservation: transitioned.reservation,
+      envelope,
+      deliveryRevision: transitioned.reservation.eventDeliveryRevision,
+    };
   }).immediate();
 
   if (txResult.kind !== "reconciled") {
     return txResult;
   }
-  const eventDeliveryPending = publishCommittedEnvelope(
+
+  const delivered = deliverAdmissionEventEnvelope({
     store,
-    input.eventStore,
-    txResult.envelope,
-  );
+    eventStore: input.eventStore,
+    envelope: txResult.envelope,
+    expectedDeliveryRevision: txResult.deliveryRevision,
+  });
+  const latest = store.get(txResult.reservation.id) ?? txResult.reservation;
   return {
     kind: "reconciled",
-    reservation: store.get(txResult.reservation.id) ?? txResult.reservation,
+    reservation: latest,
     eventEnvelope: txResult.envelope,
-    eventDeliveryPending,
+    eventDeliveryPending: delivered.kind !== "delivered" || latest.eventDeliveryPending,
   };
 }

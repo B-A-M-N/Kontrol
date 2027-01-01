@@ -5,6 +5,7 @@ import { continuations, type ContinuationRow } from "./db/schema.js";
 import { enqueueExternalWorkflowEvent } from "./reviewer-invocation/external-events.js";
 import type { ContinuationTargetKind } from "./mcp-origin/types.js";
 import { isMigrationConflictBlocked } from "./mcp-origin/migration-conflicts.js";
+import { evaluateAdmissionExecutionEligibility } from "./mcp-origin/admission-reservations.js";
 
 /**
  * Continuation — durable review-to-agent handoff packet.
@@ -333,6 +334,9 @@ export function createContinuationManager(
     if (isMigrationConflictBlocked(database, { sessionId: candidate.sessionId, continuationId: candidate.id })) {
       return null;
     }
+    if (!evaluateAdmissionExecutionEligibility(database, candidate.sessionId).allowed) {
+      return null;
+    }
 
     const nowMs = Date.now();
     const claimedAt = new Date(nowMs).toISOString();
@@ -405,6 +409,9 @@ export function createContinuationManager(
     let reaped = 0;
     for (const row of expired) {
       if (isMigrationConflictBlocked(database, { sessionId: row.sessionId, continuationId: row.id })) {
+        continue;
+      }
+      if (!evaluateAdmissionExecutionEligibility(database, row.sessionId).allowed) {
         continue;
       }
       hooks?.onBeforeUpdate?.(rowToContinuation(row));

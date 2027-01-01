@@ -12,6 +12,7 @@ import { dispatchToRegisteredAgent } from "./dispatch-service.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { supervisedMissionOptionsSchema, workOrderSchema } from "./context.js";
 import { evaluateMissionControlAdmission, forbidden, isReviewer, resolveDelegationContext, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
+import { evaluateAdmissionExecutionEligibility } from "../mcp-origin/admission-reservations.js";
 import { QUALIFICATION_KINDS } from "../qualification/runtime-receipts.js";
 import { z } from "zod/v4";
 
@@ -100,6 +101,22 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
           content: [{ type: "text" as const, text: resolved.error ?? "Unknown workspace. Open a workspace via open_workspace before dispatching a coding agent." }],
           isError: true,
         };
+      }
+      if (config.db && resolved.workSessionId) {
+        const admElig = evaluateAdmissionExecutionEligibility(config.db, resolved.workSessionId);
+        if (!admElig.allowed) {
+          return {
+            content: [{ type: "text" as const, text: `admission_quarantined (${admElig.reason}): ${admElig.detail}` }],
+            structuredContent: {
+              workspaceSessionId: resolved.workspaceSessionId,
+              workSessionId: resolved.workSessionId,
+              status: "rejected",
+              error: "admission_quarantined",
+              reason: admElig.detail,
+            },
+            isError: true,
+          };
+        }
       }
       if (missionContract) {
         const admission = evaluateMissionControlAdmission(config);

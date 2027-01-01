@@ -58,6 +58,29 @@ export interface EventStoreMemoryTelemetry {
   telemetryBuffers: number;
 }
 
+export type EventAppendOutcome =
+  | { outcome: "inserted"; event: EventStoreEvent }
+  | { outcome: "identical_replay"; event: EventStoreEvent }
+  | { outcome: "identity_conflict"; event: EventStoreEvent; mismatchFields: string[]; message: string };
+
+/**
+ * Deterministic structural JSON serialization that sorts object keys recursively
+ * and omits `undefined` properties (matching JSON round-trip semantics).
+ */
+export function canonicalEventJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => (entry === undefined ? "null" : canonicalEventJson(entry))).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalEventJson(entry)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
 export interface EventStore {
  appendEvent(input: {
    id?: string;
@@ -66,6 +89,20 @@ export interface EventStore {
    workspaceSessionId?: string;
    payload: Record<string, unknown>;
  }, opts?: { publish?: boolean }): EventStoreEvent;
+
+ /**
+  * Strict authoritative event append (K166-30): on an existing event ID,
+  * verifies logical identity (id, type, sessionId, workspaceSessionId, and
+  * canonical payload structure) and returns `identity_conflict` instead of
+  * silently accepting a colliding event with different semantics.
+  */
+ appendAuthoritativeEvent?(input: {
+   id: string;
+   type: string;
+   sessionId: string;
+   workspaceSessionId?: string;
+   payload: Record<string, unknown>;
+ }, opts?: { publish?: boolean }): EventAppendOutcome;
 
  publishEvents(events: EventStoreEvent[]): void;
 
@@ -358,6 +395,67 @@ export function createEventStore(
     }
     if (input.publish) publish(event);
     return event;
+  }
+
+  function appendAuthoritativeEvent(input: {
+    id: string;
+    type: string;
+    sessionId: string;
+    workspaceSessionId?: string;
+    payload: Record<string, unknown>;
+  }, opts: { publish?: boolean } = {}): EventAppendOutcome {
+    if (!input.id || input.id.trim().length === 0) {
+      throw new Error("appendAuthoritativeEvent requires a non-empty event id.");
+    }
+    flushTelemetryIngress(input.sessionId);
+    flushTelemetryForSession(input.sessionId);
+    const startedAt = performance.now();
+    const now = new Date().toISOString();
+    const correlation = resolveWorkspaceCorrelation(input.sessionId, input.workspaceSessionId);
+    const expectedWorkspace = correlation.workspaceSessionId ?? null;
+    const expectedCanonicalPayload = canonicalEventJson(input.payload);
+
+    try {
+      database.sqlite
+        .prepare(
+          `insert into event_log (id, type, session_id, workspace_session_id, payload, created_at)
+           values (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(input.id, input.type, input.sessionId, expectedWorkspace, JSON.stringify(input.payload), now);
+    } catch (error) {
+      const existing = getEventLogById(input.id);
+      if (!existing) throw error;
+      const mismatchFields: string[] = [];
+      if (existing.type !== input.type) mismatchFields.push("type");
+      if (existing.sessionId !== input.sessionId) mismatchFields.push("sessionId");
+      if ((existing.workspaceSessionId ?? null) !== expectedWorkspace) mismatchFields.push("workspaceSessionId");
+      if (canonicalEventJson(existing.payload) !== expectedCanonicalPayload) mismatchFields.push("payload");
+      if (mismatchFields.length > 0) {
+        return {
+          outcome: "identity_conflict",
+          event: existing,
+          mismatchFields,
+          message: `Event ID "${input.id}" already exists with conflicting ${mismatchFields.join(", ")} (existing type="${existing.type}", sessionId="${existing.sessionId}").`,
+        };
+      }
+      return { outcome: "identical_replay", event: existing };
+    }
+
+    const seq = (database.sqlite.prepare("select last_insert_rowid() as seq").get() as { seq: number }).seq;
+    const event: EventStoreEvent = {
+      id: input.id,
+      seq,
+      durable: true,
+      type: input.type,
+      sessionId: input.sessionId,
+      workspaceSessionId: correlation.workspaceSessionId,
+      workspaceProjectId: correlation.projectId,
+      payload: input.payload,
+      createdAt: now,
+    };
+    recordTiming("sqlite.commit", startedAt);
+    if (opts.publish !== false) publish(event);
+    return { outcome: "inserted", event };
   }
 
   function appendTelemetryIngress(input: {
@@ -1316,6 +1414,7 @@ export function createEventStore(
 
   return {
     appendEvent,
+    appendAuthoritativeEvent,
     appendTelemetryIngress,
     flushTelemetryIngress,
     pruneCommittedTelemetryIngress,

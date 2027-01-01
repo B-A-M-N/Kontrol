@@ -24,6 +24,9 @@ const APPROVAL_SURFACE_RETENTION_MS = APPROVAL_SURFACE_RECENCY_MS * 2;
 /** Canonical terminal work-session statuses (shared with server.ts). */
 export const terminalWorkSessionStatuses = new Set(["approved", "rejected", "cancelled", "failed", "failed_protocol"]);
 
+/** Prevent duplicate active MaintenanceCoordinator instances on the same DatabaseHandle (K166-37, NC-40/NC-63). */
+const activeCoordinatorByDb = new WeakMap<DatabaseHandle, { id: string }>();
+
 export interface MaintenanceDeps {
   config: ServerConfig;
   db?: DatabaseHandle;
@@ -75,6 +78,13 @@ export interface MaintenanceDeps {
 
 export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
   const { config, db, workSessions, approvalRequests, eventStore, mutationReceipts, reviewCheckpoints, managedWorktreeGc, pruneDeploymentBackups, onApprovalExpired, presentationRecovery, approvalExpiry, pruneSurfaceEvents, admissionRecovery } = deps;
+  const coordinatorToken = { id: `maint_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` };
+  if (db) {
+    if (activeCoordinatorByDb.has(db)) {
+      throw new Error("maintenance_coordinator_already_active: A MaintenanceCoordinator is already running for this DatabaseHandle; stop() it before starting another.");
+    }
+    activeCoordinatorByDb.set(db, coordinatorToken);
+  }
   const reportMaintenanceFailure = (scope: string, error: unknown, fields: Record<string, unknown> = {}) => {
     const detail = error instanceof Error ? error.message : String(error);
     logEvent(config.logging, "error", "maintenance_failure", { scope, detail, ...fields });
@@ -484,7 +494,13 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
   async function stop(): Promise<void> {
     maintenanceStopped = true;
     clearInterval(maintenanceTimer);
-    await currentCycleCompletion;
+    try {
+      await currentCycleCompletion;
+    } finally {
+      if (db && activeCoordinatorByDb.get(db) === coordinatorToken) {
+        activeCoordinatorByDb.delete(db);
+      }
+    }
   }
 
   /** Seed the runtime-reconciliation cursor from startup recovery, so the

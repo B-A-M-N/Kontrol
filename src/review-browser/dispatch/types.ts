@@ -29,6 +29,8 @@ export interface ReviewerTurnDispatcherInput {
   ) => "qualified" | "discovered_current" | "incompatible" | "unknown";
   requireQualifiedToolSurface?: boolean;
   isQualificationFixtureWorkSession?: (workSessionId: string) => boolean;
+  /** K166-33: Refuse browser review turn execution for admission-quarantined sessions. */
+  checkAdmissionEligibility?: (workSessionId: string) => { allowed: true } | { allowed: false; reason: string; detail: string };
   maxConcurrentPerProfile?: number;
   /** Optional composer hydration timeout passed to provider draft preparation. */
   composerHydrationTimeoutMs?: number;

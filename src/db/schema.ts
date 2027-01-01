@@ -2341,6 +2341,13 @@ export const workSessionAdmissionReservations = sqliteTable("work_session_admiss
   eventDeliveryPending: integer("event_delivery_pending").notNull().default(0),
   eventDeliveryError: text("event_delivery_error"),
   pendingEventEnvelopeJson: text("pending_event_envelope_json"),
+  pendingEventId: text("pending_event_id"),
+  eventDeliveryRevision: integer("event_delivery_revision").notNull().default(0),
+  reconciliationState: text("reconciliation_state").notNull().default("normal"),
+  reconciliationCode: text("reconciliation_code"),
+  reconciliationFirstDetectedAt: text("reconciliation_first_detected_at"),
+  reconciliationLastDetectedAt: text("reconciliation_last_detected_at"),
+  reconciliationResolvedAt: text("reconciliation_resolved_at"),
   recoveryAttempts: integer("recovery_attempts").notNull().default(0),
   nextRetryAt: text("next_retry_at"),
   errorMessage: text("error_message"),
@@ -2350,6 +2357,9 @@ export const workSessionAdmissionReservations = sqliteTable("work_session_admiss
   index("ws_admission_reservations_stage_idx").on(table.stage, table.expiresAt),
   index("ws_admission_reservations_session_idx").on(table.workSessionId),
   index("ws_admission_reservations_owner_mut_idx").on(table.ownerPrincipalId, table.clientMutationId),
+  index("ws_admission_reservations_recovery_idx").on(table.stage, table.reconciliationState, table.recoveryAttempts, table.updatedAt, table.id),
+  index("ws_admission_reservations_reconcile_idx").on(table.reconciliationState, table.stage),
+  index("ws_admission_reservations_event_pending_idx").on(table.eventDeliveryPending, table.stage, table.updatedAt, table.id),
 ]);
 
 /** Durable MCP origin transfer intents ensuring stable transferId & writer fencing across quiescence/restarts (Item 4). */

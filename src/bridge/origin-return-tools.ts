@@ -27,6 +27,7 @@ import {
   livePrincipalId,
   requireWorkSessionMutation,
   reviewerAuthorityDenial,
+  workspaceScopeSessionKey,
 } from "./shared.js";
 import { createMcpOriginStore, formatSafeAuthorLabel, supportedResumeModesForOrigin } from "../mcp-origin/origin-store.js";
 import {
@@ -333,6 +334,12 @@ export function registerOriginReturnTools(server: McpServer, config: BridgeConfi
           structuredContent: { ok: false, code: claimed.code, error: claimed.message },
           isError: true,
         });
+      }
+      const scopeKey = workspaceScopeSessionKey(config);
+      if (scopeKey || !config.connectionContext) {
+        try {
+          config.workspaces?.setActiveSession(claimed.delivery.workspaceSessionId, claimed.delivery.workSessionId, scopeKey);
+        } catch { /* workspace may be opened on a separate transport */ }
       }
       const cont = claimed.delivery.continuationId
         ? config.continuationManager.get(claimed.delivery.continuationId)

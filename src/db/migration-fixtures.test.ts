@@ -533,4 +533,46 @@ console.log("migration-fixtures: v164 -> v165 non-destructive duplicate preserva
 }
 console.log("migration-fixtures: early-165 (61619a89) incompatibility refusal + clean v166 forward upgrade passed");
 
+// ── 11. v166 -> v167 forward upgrade preserves reservations and backfills pending_event_id ──
+{
+  const sqlite = new Database(":memory:");
+  try {
+    migrateUpTo(sqlite, 166);
+    const now = new Date().toISOString();
+    const env = {
+      eventId: "adm_ev_backfill_1",
+      eventType: "admission.reservation.finalized",
+      reservationId: "adm_v166_1",
+      workSessionId: "ws_v166_1",
+      reservationRevision: 3,
+      occurredAt: now,
+      payload: { reservationId: "adm_v166_1", source: "live" },
+    };
+    sqlite.prepare(`
+      insert into work_session_admission_reservations (
+        id, workspace_session_id, work_session_id, owner_principal_id, request_digest,
+        stage, planned_route_json, expires_at, revision, event_delivery_pending,
+        pending_event_envelope_json, recovery_attempts, created_at, updated_at
+      ) values ('adm_v166_1', 'w1', 'ws_v166_1', 'owner-1', 'dig', 'finalized', '{}', ?, 3, 1, ?, 0, ?, ?)
+    `).run(now, JSON.stringify(env), now, now);
+
+    migrateDatabase(sqlite);
+    const postContract = inspectDatabaseSchemaContract(sqlite);
+    assert.equal(postContract.ok, true, "v166 -> v167 upgrades cleanly to full schema contract");
+    assert.equal(postContract.appliedVersion, LATEST_SCHEMA_VERSION);
+    const row = sqlite.prepare(`
+      select pending_event_id as pendingEventId, event_delivery_revision as deliveryRevision,
+             reconciliation_state as reconciliationState
+        from work_session_admission_reservations
+       where id = 'adm_v166_1'
+    `).get() as { pendingEventId?: string | null; deliveryRevision?: number; reconciliationState?: string };
+    assert.equal(row.pendingEventId, "adm_ev_backfill_1", "v167 backfills pending_event_id from pending_event_envelope_json");
+    assert.equal(row.deliveryRevision, 0);
+    assert.equal(row.reconciliationState, "normal");
+  } finally {
+    sqlite.close();
+  }
+}
+console.log("migration-fixtures: v166 -> v167 forward upgrade and pending_event_id backfill passed");
+
 console.log("migration-fixtures.test.ts: all assertions passed");

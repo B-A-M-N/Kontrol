@@ -34,6 +34,7 @@ import type {
   ReturnInboxMetrics,
 } from "./types.js";
 import { isMigrationConflictBlocked } from "./migration-conflicts.js";
+import { evaluateAdmissionExecutionEligibility } from "./admission-reservations.js";
 
 /** Default editing lease duration (separate from 60s dispatcher claim). */
 export const DEFAULT_ORIGIN_EDITING_LEASE_MS = 15 * 60_000;
@@ -362,6 +363,14 @@ export function createOriginReturnInboxStore(db: DatabaseHandle) {
         ok: false,
         code: "migration_conflict_quarantined",
         message: `Session ${row.workSessionId} has unresolved duplicate-continuation migration conflicts; owner reconciliation required.`,
+      };
+    }
+    const admissionEligibility = evaluateAdmissionExecutionEligibility(db, row.workSessionId);
+    if (!admissionEligibility.allowed) {
+      return {
+        ok: false,
+        code: "session_not_actionable",
+        message: `admission_quarantined (${admissionEligibility.reason}): ${admissionEligibility.detail}`,
       };
     }
     const sess = db.db.select().from(workSessions).where(eq(workSessions.id, row.workSessionId)).get();

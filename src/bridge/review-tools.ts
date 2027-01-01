@@ -29,7 +29,7 @@ import {
 } from "./review-participant-guard.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { retryableMutationValidationResult } from "../mutation-receipts.js";
-import { assertWorkerSessionBinding, defaultLiveWaiters, forbidden, isReviewer, isWorkerOrClient, liveOwnerContextId, livePrincipalId, reviewClaimContextId, reviewOwnerContextId, parsePatchFiles, requireWorkSessionMutation, requireWorkSessionRead, workspaceAppModelAndAppMeta } from "./shared.js";
+import { assertWorkerSessionBinding, defaultLiveWaiters, forbidden, isReviewer, isWorkerOrClient, liveOwnerContextId, livePrincipalId, reviewClaimContextId, reviewerAuthorityDenial, reviewOwnerContextId, parsePatchFiles, requireWorkSessionMutation, requireWorkSessionRead, workspaceAppModelAndAppMeta } from "./shared.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createWebUiSafeSubmissionProjection } from "../review-browser/webui-cloud-projection.js";
@@ -42,6 +42,7 @@ import { authorizeMcpOriginForSession } from "../mcp-origin/origin-authority.js"
 import { createMcpOriginStore } from "../mcp-origin/origin-store.js";
 import { createOriginReturnInboxStore } from "../mcp-origin/return-inbox-store.js";
 import { isMigrationConflictBlocked } from "../mcp-origin/migration-conflicts.js";
+import { evaluateAdmissionExecutionEligibility } from "../mcp-origin/admission-reservations.js";
 import { implementationReportSchema } from "../mission/implementation-report.js";
 import { randomUUID } from "node:crypto";
 
@@ -178,6 +179,18 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       // submit a different session for review.
       const bind = assertWorkerSessionBinding(config, sessionId);
       if (bind) return bind;
+
+      // K166-33: Refuse execution/resubmission when session admission is quarantined.
+      if (config.db) {
+        const admElig = evaluateAdmissionExecutionEligibility(config.db, sessionId);
+        if (!admElig.allowed) {
+          return retryableMutationValidationResult({
+            content: [{ type: "text" as const, text: `admission_quarantined (${admElig.reason}): ${admElig.detail}` }],
+            structuredContent: { ok: false, code: "admission_quarantined", reason: admElig.reason, error: admElig.detail },
+            isError: true,
+          });
+        }
+      }
 
       // P0-2: Authorize the exact submitting MCP origin BEFORE reading
       // workspace changes or performing any side effects.
@@ -955,6 +968,10 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           if (isMigrationConflictBlocked(config.db, { sessionId })) {
             return retryableFeedbackError("Origin transfer denied: session has unresolved migration conflicts.");
           }
+          const admReassignElig = evaluateAdmissionExecutionEligibility(config.db, sessionId);
+          if (!admReassignElig.allowed) {
+            return retryableFeedbackError(`Origin transfer denied: admission_quarantined (${admReassignElig.reason}): ${admReassignElig.detail}`);
+          }
           if (handoff.expectedSourceGeneration === undefined) {
             return retryableFeedbackError("Origin transfer requires expectedSourceGeneration.");
           }
@@ -1636,6 +1653,15 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           isError: true,
         };
       }
+      if (config.db) {
+        const admRedriveElig = evaluateAdmissionExecutionEligibility(config.db, workSessionId);
+        if (!admRedriveElig.allowed) {
+          return {
+            content: [{ type: "text" as const, text: `admission_quarantined (${admRedriveElig.reason}): ${admRedriveElig.detail}` }],
+            isError: true,
+          };
+        }
+      }
       const continuation = config.continuationManager.get(continuationId);
       if (!continuation || continuation.migrationConflictGroup || continuation.sessionId !== workSessionId || continuation.status !== "pending" || continuation.verdict !== "changes_requested") {
         return { content: [{ type: "text" as const, text: "Continuation is not a pending changes-requested continuation for this work session." }], isError: true };
@@ -1653,6 +1679,93 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         content: [{ type: "text" as const, text: "Continuation dispatch redriven." }],
         structuredContent: { redriven: true, continuationId: continuation.id, status: "pending" },
       };
+    },
+  );
+}
+
+/**
+ * Back-slice reviewer-only checkpoint coverage reassessment tool (Phase 8 E2E discovery).
+ * Exposes `reviewWorkflow.reassessUnknownProvenance` so an authenticated reviewer can
+ * inspect a workspace snapshot after an agent runs ordinary `bash` tests (which record
+ * durable `unknown` shell mutation provenance), record an audited reassessment without
+ * weakening fail-closed shell tracking, and unblock subsequent submission approval.
+ */
+export function registerReviewProvenanceTools(server: McpServer, config: BridgeConfig): void {
+  registerMutationAppTool(
+    server,
+    "reassess_checkpoint_coverage",
+    {
+      title: "Reassess unknown checkpoint coverage",
+      description: "Reviewer-only audited reassessment of unknown shell mutation provenance (e.g., after an agent ran bash tests). Verifies that the live workspace matches the exact inspected snapshot, preserves original unknown provenance evidence rows, and records an audited reassessment so a fresh submission can attain complete checkpoint coverage.",
+      inputSchema: {
+        sessionId: z.string().min(1).describe("Work session ID with unknown shell mutation provenance."),
+        snapshotKind: z.enum(["git", "filesystem"]).describe("Snapshot backend kind of the inspected submission/workspace snapshot."),
+        snapshotRef: z.string().min(1).describe("Exact inspected snapshot reference (git tree/commit or filesystem manifest ref)."),
+        reason: z.string().trim().min(1).describe("Explicit reviewer inspection rationale."),
+        clientMutationId: z.string().min(1).max(200).optional(),
+      },
+      outputSchema: {
+        reassessmentId: z.string(),
+        operationIds: z.array(z.string()),
+        coverageStatus: z.enum(["complete", "incomplete", "unknown"]),
+      },
+      _meta: workspaceAppModelAndAppMeta(),
+      annotations: { readOnlyHint: false },
+    },
+    config,
+    async ({ sessionId, snapshotKind, snapshotRef, reason }) => {
+      if (!isReviewer(config.principalRole)) {
+        return forbidden(config.principalRole, "reassess_checkpoint_coverage");
+      }
+      if (config.connectionContext) {
+        const reviewerDenied = reviewerAuthorityDenial(config);
+        if (reviewerDenied) return reviewerDenied;
+      }
+      const access = requireWorkSessionMutation(config, sessionId);
+      if (access) return access;
+      if (config.db) {
+        const admElig = evaluateAdmissionExecutionEligibility(config.db, sessionId);
+        if (!admElig.allowed) {
+          return {
+            content: [{ type: "text" as const, text: `admission_quarantined (${admElig.reason}): ${admElig.detail}` }],
+            isError: true,
+          };
+        }
+      }
+      const reviewerPrincipalId = livePrincipalId(config) ?? config.principalId;
+      if (!reviewerPrincipalId) {
+        return {
+          content: [{ type: "text" as const, text: "Reassessment requires an authenticated reviewer principal." }],
+          isError: true,
+        };
+      }
+      try {
+        const result = await config.reviewWorkflow.reassessUnknownProvenance({
+          sessionId,
+          snapshotKind,
+          snapshotRef,
+          invocationOrigin: "authenticated_reviewer",
+          reviewerPrincipalId,
+          reviewerOwnerContextId: reviewOwnerContextId(config),
+          reason,
+        });
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Checkpoint coverage reassessed (${result.reassessmentId}, status=${result.coverageStatus}, operations=${result.operationIds.length}).`,
+          }],
+          structuredContent: {
+            reassessmentId: result.reassessmentId,
+            operationIds: result.operationIds,
+            coverageStatus: result.coverageStatus,
+          },
+        };
+      } catch (error) {
+        return {
+          content: [{ type: "text" as const, text: error instanceof Error ? error.message : "Failed to reassess checkpoint coverage." }],
+          isError: true,
+        };
+      }
     },
   );
 }

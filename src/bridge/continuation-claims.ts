@@ -8,6 +8,7 @@ import type { Continuation } from "../continuation.js";
 import type { DispatchOutboxEvent } from "../dispatch-outbox.js";
 
 import { isMigrationConflictBlocked } from "../mcp-origin/migration-conflicts.js";
+import { evaluateAdmissionExecutionEligibility } from "../mcp-origin/admission-reservations.js";
 
 /** Durable outbox claims: enqueue ready continuations for this dispatcher. */
 
@@ -19,6 +20,9 @@ export function enqueueReadyContinuations(ctx: DispatchContext): void {
     // quarantined migration-conflict continuations or conflicted sessions.
     if (cont.migrationConflictGroup) continue;
     if (ctx.config.db && isMigrationConflictBlocked(ctx.config.db, { sessionId: cont.sessionId, continuationId: cont.id })) {
+      continue;
+    }
+    if (ctx.config.db && !evaluateAdmissionExecutionEligibility(ctx.config.db, cont.sessionId).allowed) {
       continue;
     }
     if (!outbox.hasLogical("continuation.ready", cont.id, cont.reviewEpoch)) {

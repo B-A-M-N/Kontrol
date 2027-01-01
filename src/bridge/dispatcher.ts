@@ -26,7 +26,7 @@ import { tryDispatchPeerContinuation } from "./peer-continuation.js";
 import { dispatchAcpContinuation } from "./acp-continuation.js";
 import { createOriginReturnInboxStore } from "../mcp-origin/return-inbox-store.js";
 import { isMigrationConflictBlocked } from "../mcp-origin/migration-conflicts.js";
-import { isSessionAdmissionCleanupPending } from "../mcp-origin/admission-reservations.js";
+import { evaluateAdmissionExecutionEligibility } from "../mcp-origin/admission-reservations.js";
 
 const DISPATCH_BLOCKED_SESSION_STATUSES = new Set([...TERMINAL_STATUSES, "cancelling"]);
 
@@ -128,27 +128,35 @@ export async function runContinuationTick(
         return "completed";
       }
 
-      // K166-09 (NC-22): Quarantine sessions with unresolved admission cleanup_pending.
-      if (config.db && isSessionAdmissionCleanupPending(config.db, cont.sessionId)) {
-        const alreadyAlerted = config.eventStore.getEventsForSession(cont.sessionId)
-          .some((e) => e.type === "continuation.admission_cleanup_pending" && (e.payload as { continuationId?: unknown }).continuationId === cont.id);
-        if (!alreadyAlerted) {
-          config.eventStore.appendEvent({
-            type: "continuation.admission_cleanup_pending",
-            sessionId: cont.sessionId,
-            payload: {
-              continuationId: cont.id,
-              reason: "Work session has an unresolved cleanup_pending admission reservation; dispatch refused until recovery completes.",
-            },
-          });
+      // K166-09 / K166-33 (NC-22, NC-51): Universal admission quarantine across
+      // cleanup_pending, admission_inconsistent, recovery_exhausted, and authority_unverified.
+      if (config.db) {
+        const admElig = evaluateAdmissionExecutionEligibility(config.db, cont.sessionId);
+        if (!admElig.allowed) {
+          const alreadyAlerted = config.eventStore.getEventsForSession(cont.sessionId)
+            .some((e) => e.type === "continuation.admission_cleanup_pending"
+              && (e.payload as { continuationId?: unknown; reasonCode?: unknown }).continuationId === cont.id
+              && (e.payload as { reasonCode?: unknown }).reasonCode === admElig.reason);
+          if (!alreadyAlerted) {
+            config.eventStore.appendEvent({
+              type: "continuation.admission_cleanup_pending",
+              sessionId: cont.sessionId,
+              payload: {
+                continuationId: cont.id,
+                reasonCode: admElig.reason,
+                ...(admElig.reservationId ? { reservationId: admElig.reservationId } : {}),
+                reason: admElig.detail,
+              },
+            });
+          }
+          if (outboxEvent) {
+            config.dispatchOutbox?.markSuspended(
+              claimOf(outboxEvent),
+              `admission_quarantined:${admElig.reason}: ${admElig.detail}`,
+            );
+          }
+          return "deferred";
         }
-        if (outboxEvent) {
-          config.dispatchOutbox?.markSuspended(
-            claimOf(outboxEvent),
-            "admission_cleanup_pending: awaiting admission recovery completion",
-          );
-        }
-        return "deferred";
       }
 
       // Corrective Review 95884e88 Item 2: Universal migration-conflict quarantine
@@ -391,6 +399,31 @@ export async function runContinuationTick(
         if (!cont) {
           config.dispatchOutbox.markCompleted(claim);
           continue;
+        }
+        // K166-33: Suspend outbox rows for any admission-quarantined session
+        // BEFORE checking status so claimed/inconsistent sessions never slip through.
+        if (config.db) {
+          const admElig = evaluateAdmissionExecutionEligibility(config.db, cont.sessionId);
+          if (!admElig.allowed) {
+            const alreadyAlerted = config.eventStore.getEventsForSession(cont.sessionId)
+              .some((e) => e.type === "continuation.admission_cleanup_pending"
+                && (e.payload as { continuationId?: unknown; reasonCode?: unknown }).continuationId === cont.id
+                && (e.payload as { reasonCode?: unknown }).reasonCode === admElig.reason);
+            if (!alreadyAlerted) {
+              config.eventStore.appendEvent({
+                type: "continuation.admission_cleanup_pending",
+                sessionId: cont.sessionId,
+                payload: {
+                  continuationId: cont.id,
+                  reasonCode: admElig.reason,
+                  ...(admElig.reservationId ? { reservationId: admElig.reservationId } : {}),
+                  reason: admElig.detail,
+                },
+              });
+            }
+            config.dispatchOutbox.markSuspended(claim, `admission_quarantined:${admElig.reason}: ${admElig.detail}`);
+            continue;
+          }
         }
         // Corrective Review 95884e88 Item 2: Suspend outbox rows for any
         // migration-conflict continuation (whether pending OR previously claimed!)

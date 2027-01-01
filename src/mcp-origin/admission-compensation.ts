@@ -1,16 +1,21 @@
 /**
  * Single authoritative atomic admission compensation (K166-01, K166-03, K166-05,
- * K166-09, K166-15, K166-17, K166-18).
+ * K166-09, K166-15, K166-17, K166-18, K166-23, K166-24, K166-29, K166-30,
+ * K166-32, K166-34D).
  *
  * Guarantees:
+ * - NEVER allows reservationless compensation to destroy a session that has an
+ *   associated admission reservation (K166-24).
+ * - Requires mandatory `expectedRevision` AND unexpired `expectedLeaseToken`
+ *   whenever compensating an owned nonterminal reservation (K166-23).
  * - NEVER closes review authority or revokes origins on a `finalized` reservation
  *   or a live/non-drafting/non-failed session (`already_finalized`, `stale_reservation`).
- * - Verifies reservation <-> session <-> origin identity AND live unexpired lease
- *   before mutating anything.
- * - Persists the canonical `AdmissionEventEnvelope` with `event_delivery_pending=1`
- *   INSIDE the commit transaction so crash-after-commit never loses event intent.
- * - Separates transactional failures (`cleanup_pending` / `cleanup_state_unpersisted`)
- *   from post-commit event publication failures (`eventDeliveryPending: true`).
+ * - On transactional failure, persists `cleanup_pending` using ONLY the originally
+ *   authorized `(stage, revision, leaseToken)` — NEVER adopting or clearing a
+ *   replacement worker's lease (K166-32).
+ * - Persists canonical `AdmissionEventEnvelope` + `pendingEventId` + incremented
+ *   `eventDeliveryRevision` atomically inside commit tx and delivers via
+ *   conflict-verified conditional acknowledgement (K166-29, K166-30).
  */
 import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
@@ -19,27 +24,35 @@ import type { EventStore } from "../event-log.js";
 import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
 import { createMcpOriginStore } from "./origin-store.js";
 import {
-  validateAdmissionLease,
+  validateAdmissionOwnership,
   type AdmissionEventEnvelope,
+  type AdmissionOwnershipFailureCode,
 } from "./admission-contract.js";
 import {
   createAdmissionReservationStore,
   MAX_ADMISSION_RECOVERY_ATTEMPTS,
   type AdmissionReservation,
+  type AdmissionReservationStage,
 } from "./admission-reservations.js";
+import { deliverAdmissionEventEnvelope } from "./admission-finalization.js";
 
 export interface CompensateAdmissionInput {
   db: DatabaseHandle;
+  /** Required whenever the work session has an associated admission reservation. */
   reservationId?: string;
   workSessionId: string;
   originId?: string;
+  /** Mandatory when compensating an owned nonterminal reservation. */
   expectedRevision?: number;
+  /** Mandatory when compensating an owned nonterminal reservation. */
   expectedLeaseToken?: string;
   reason: string;
   eventStore?: EventStore;
   nowMs?: number;
   /** Optional fault-injection hook executed inside the immediate tx before authority cleanup. */
   beforeAuthorityClose?: () => void;
+  /** Optional fault-injection hook executed after rollback and BEFORE cleanup_pending persistence (K166-32). */
+  beforeFailurePersistence?: () => void;
   /** Optional fault-injection hook executed after DB commit and before event publication. */
   afterCommitBeforeEvent?: () => void;
 }
@@ -53,9 +66,14 @@ export type CompensationResult =
     }
   | { kind: "already_compensated"; reservation?: AdmissionReservation }
   | { kind: "already_finalized"; reservation: AdmissionReservation }
-  | { kind: "stale_reservation"; reason: string; reservation?: AdmissionReservation }
+  | {
+      kind: "stale_reservation";
+      code?: AdmissionOwnershipFailureCode | "reservation_required" | "session_not_compensable" | "ownership_lost_during_failure";
+      reason: string;
+      reservation?: AdmissionReservation;
+    }
   | { kind: "identity_mismatch"; reason: string }
-  | { kind: "cleanup_pending"; error: string; recoveryAttempts: number; nextRetryAt: string }
+  | { kind: "cleanup_pending"; error: string; recoveryAttempts: number; nextRetryAt: string | null }
   | { kind: "cleanup_state_unpersisted"; error: string; persistenceError: string };
 
 function computeRetryBackoffMs(attempts: number): number {
@@ -65,21 +83,49 @@ function computeRetryBackoffMs(attempts: number): number {
 export function compensateAdmissionReservation(input: CompensateAdmissionInput): CompensationResult {
   const store = createAdmissionReservationStore(input.db);
   const originStore = createMcpOriginStore(input.db);
-  const nowMs = input.nowMs ?? Date.now();
-  const nowIso = new Date(nowMs).toISOString();
 
   let txOutcome:
-    | { kind: "compensated"; reservation?: AdmissionReservation; envelope?: AdmissionEventEnvelope }
+    | { kind: "compensated"; reservation?: AdmissionReservation; envelope?: AdmissionEventEnvelope; deliveryRevision?: number }
     | { kind: "already_compensated"; reservation?: AdmissionReservation }
     | { kind: "already_finalized"; reservation: AdmissionReservation }
-    | { kind: "stale_reservation"; reason: string; reservation?: AdmissionReservation }
+    | {
+        kind: "stale_reservation";
+        code?: AdmissionOwnershipFailureCode | "reservation_required" | "session_not_compensable";
+        reason: string;
+        reservation?: AdmissionReservation;
+      }
     | { kind: "identity_mismatch"; reason: string };
 
-  let currentAttempts = 0;
+  // K166-32: Capture the originally authorized ownership snapshot BEFORE any mutation throws.
+  let authorizedFailureFence:
+    | {
+        reservationId: string;
+        expectedStage: AdmissionReservationStage;
+        expectedRevision: number;
+        expectedLeaseToken: string;
+        currentAttempts: number;
+      }
+    | undefined;
 
   try {
     txOutcome = input.db.sqlite.transaction(() => {
-      // 1–2. Reload reservation (if supplied) and work session inside the tx.
+      // K166-34D: Resolve effective wall-clock time AFTER acquiring the SQLite write lock.
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      // K166-24: Always inspect whether this work session has an associated admission
+      // reservation BEFORE permitting reservationless cleanup.
+      const associated = store.getByWorkSessionId(input.workSessionId);
+      if (associated && !input.reservationId) {
+        return {
+          kind: "stale_reservation" as const,
+          code: "reservation_required" as const,
+          reason: `Explicit reservation authority required: work session ${input.workSessionId} has admission reservation ${associated.id} (stage="${associated.stage}").`,
+          reservation: associated,
+        };
+      }
+
+      // 1–2. Reload reservation (if supplied) and verify identity consistency.
       const res = input.reservationId ? store.get(input.reservationId) : undefined;
       if (input.reservationId && !res) {
         return {
@@ -87,8 +133,11 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
           reason: `Admission reservation ${input.reservationId} does not exist.`,
         };
       }
-      if (res) {
-        currentAttempts = res.recoveryAttempts;
+      if (associated && res && associated.id !== res.id) {
+        return {
+          kind: "identity_mismatch" as const,
+          reason: `Work session ${input.workSessionId} is associated with reservation ${associated.id}, not ${res.id}.`,
+        };
       }
 
       // 3. Verify reservation belongs to the requested work session.
@@ -117,7 +166,7 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
         }
       }
 
-      // 5–8. Inspect current reservation stage & enforce revision + live unexpired lease (K166-15).
+      // 5–8. Terminal idempotency first, then MANDATORY ownership authority (K166-23)!
       if (res) {
         if (res.stage === "finalized") {
           return { kind: "already_finalized" as const, reservation: res };
@@ -125,23 +174,30 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
         if (res.stage === "compensated") {
           return { kind: "already_compensated" as const, reservation: res };
         }
-        if (input.expectedRevision !== undefined && res.revision !== input.expectedRevision) {
+        const ownership = validateAdmissionOwnership(
+          res,
+          {
+            expectedRevision: input.expectedRevision,
+            expectedLeaseToken: input.expectedLeaseToken,
+          },
+          nowMs,
+        );
+        if (!ownership.ok) {
           return {
             kind: "stale_reservation" as const,
-            reason: `Reservation ${res.id} revision changed (expected ${input.expectedRevision}, actual ${res.revision}).`,
+            code: ownership.code,
+            reason: ownership.message,
             reservation: res,
           };
         }
-        if (input.expectedLeaseToken !== undefined) {
-          const leaseCheck = validateAdmissionLease(res, input.expectedLeaseToken, nowMs);
-          if (!leaseCheck.ok) {
-            return {
-              kind: "stale_reservation" as const,
-              reason: leaseCheck.message,
-              reservation: res,
-            };
-          }
-        }
+        // Snapshot the exact authorized identity before mutating or invoking hooks (K166-32).
+        authorizedFailureFence = {
+          reservationId: res.id,
+          expectedStage: res.stage,
+          expectedRevision: res.revision,
+          expectedLeaseToken: input.expectedLeaseToken!,
+          currentAttempts: res.recoveryAttempts,
+        };
       }
 
       const sessionRow = input.db.sqlite.prepare(
@@ -159,6 +215,7 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
       if (sessionRow && sessionRow.status !== "drafting" && sessionRow.status !== "failed") {
         return {
           kind: "stale_reservation" as const,
+          code: "session_not_compensable" as const,
           reason: `Work session ${input.workSessionId} is "${sessionRow.status}" and cannot be compensated as an incomplete admission.`,
           ...(res ? { reservation: res } : {}),
         };
@@ -186,9 +243,10 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
         }
       }
 
-      // 12. Commit `compensated` AND canonical event envelope atomically (K166-17, K166-18).
+      // 12. Commit `compensated` AND canonical event envelope + delivery fencing atomically.
       let updatedRes: AdmissionReservation | undefined;
       let envelope: AdmissionEventEnvelope | undefined;
+      let deliveryRevision: number | undefined;
       if (res) {
         const nextRev = res.revision + 1;
         envelope = {
@@ -210,7 +268,7 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
           id: res.id,
           expectedStage: res.stage,
           expectedRevision: res.revision,
-          ...(input.expectedLeaseToken !== undefined ? { expectedLeaseToken: input.expectedLeaseToken } : {}),
+          expectedLeaseToken: input.expectedLeaseToken!,
           nextStage: "compensated",
           updates: {
             clearLease: true,
@@ -219,6 +277,9 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
             eventDeliveryPending: true,
             eventDeliveryError: null,
             pendingEventEnvelope: envelope,
+            reconciliationState: res.reconciliationState === "normal" ? "normal" : "resolved",
+            reconciliationCode: null,
+            ...(res.reconciliationState !== "normal" ? { reconciliationResolvedAt: nowIso } : {}),
           },
           nowMs,
         });
@@ -226,39 +287,74 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
           throw new Error(`admission_compensation_cas_conflict: ${transitioned.message}`);
         }
         updatedRes = transitioned.reservation;
+        deliveryRevision = transitioned.reservation.eventDeliveryRevision;
       }
 
-      return { kind: "compensated" as const, reservation: updatedRes, envelope };
+      return { kind: "compensated" as const, reservation: updatedRes, envelope, deliveryRevision };
     }).immediate();
   } catch (err) {
     // Only transactional DB failures enter cleanup_pending!
     const errMsg = err instanceof Error ? err.message : String(err);
-    const nextAttempts = currentAttempts + 1;
-    const nextRetryAt = new Date(nowMs + computeRetryBackoffMs(nextAttempts)).toISOString();
-    if (input.reservationId) {
+    const failNowMs = input.nowMs ?? Date.now();
+    const nextAttempts = (authorizedFailureFence?.currentAttempts ?? 0) + 1;
+    const nextRetryAt = nextAttempts >= MAX_ADMISSION_RECOVERY_ATTEMPTS
+      ? null
+      : new Date(failNowMs + computeRetryBackoffMs(nextAttempts)).toISOString();
+
+    if (authorizedFailureFence) {
+      input.beforeFailurePersistence?.();
       try {
-        const current = store.get(input.reservationId);
-        if (current && current.stage !== "finalized" && current.stage !== "compensated") {
-          const persisted = store.transitionReservation({
-            id: current.id,
-            expectedStage: current.stage,
-            expectedRevision: current.revision,
+        // K166-32: Persist cleanup_pending ONLY if our ORIGINAL authorized
+        // `(stage, revision, leaseToken)` is STILL current! Never adopt a
+        // competing worker's revision or clear its lease.
+        const persisted = input.db.sqlite.transaction(() => {
+          const txNowMs = input.nowMs ?? Date.now();
+          const current = store.get(authorizedFailureFence!.reservationId);
+          if (!current) {
+            return { ok: false as const, stale: true, message: "Reservation disappeared during failure persistence." };
+          }
+          if (current.stage === "finalized" || current.stage === "compensated") {
+            return { ok: false as const, stale: true, message: `Reservation already reached terminal stage "${current.stage}".` };
+          }
+          const t = store.transitionReservation({
+            id: authorizedFailureFence!.reservationId,
+            expectedStage: authorizedFailureFence!.expectedStage,
+            expectedRevision: authorizedFailureFence!.expectedRevision,
+            expectedLeaseToken: authorizedFailureFence!.expectedLeaseToken,
             nextStage: "cleanup_pending",
             updates: {
               clearLease: true,
               recoveryAttempts: nextAttempts,
-              nextRetryAt: nextAttempts >= MAX_ADMISSION_RECOVERY_ATTEMPTS ? null : nextRetryAt,
+              nextRetryAt,
               errorMessage: `${input.reason} | cleanup_failed: ${errMsg}`,
             },
-            nowMs,
+            nowMs: txNowMs,
           });
-          if (!persisted.ok) {
+          if (!t.ok) {
+            const ownershipLost = t.code === "cas_conflict"
+              || t.code === "revision_mismatch"
+              || t.code === "lease_mismatch"
+              || t.code === "lease_expired"
+              || t.code === "lease_invalid";
+            return { ok: false as const, stale: ownershipLost, message: t.message };
+          }
+          return { ok: true as const };
+        }).immediate();
+
+        if (!persisted.ok) {
+          if (persisted.stale) {
             return {
-              kind: "cleanup_state_unpersisted",
-              error: errMsg,
-              persistenceError: persisted.message,
+              kind: "stale_reservation",
+              code: "ownership_lost_during_failure",
+              reason: `Compensation failed (${errMsg}) and ownership changed before cleanup_pending could be persisted (${persisted.message}); replacement owner preserved.`,
+              reservation: store.get(authorizedFailureFence.reservationId),
             };
           }
+          return {
+            kind: "cleanup_state_unpersisted",
+            error: errMsg,
+            persistenceError: persisted.message,
+          };
         }
       } catch (persistErr) {
         return {
@@ -296,36 +392,29 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
     return txOutcome;
   }
 
-  // Post-commit event publication is STRICTLY separate from the DB transaction (K166-03/17/18).
+  // Post-commit event publication is STRICTLY separate from the DB transaction.
   let eventDeliveryPending = Boolean(txOutcome.envelope);
-  try {
-    input.afterCommitBeforeEvent?.();
-    if (input.eventStore) {
-      if (txOutcome.envelope) {
-        input.eventStore.appendEvent({
-          id: txOutcome.envelope.eventId,
-          type: txOutcome.envelope.eventType,
-          sessionId: txOutcome.envelope.workSessionId,
-          payload: txOutcome.envelope.payload,
-        });
-        store.markEventDeliveryStatus(txOutcome.envelope.reservationId, false, null, txOutcome.envelope.eventId);
-        eventDeliveryPending = false;
-      } else {
-        input.eventStore.appendEvent({
-          type: "admission.reservation.compensated",
-          sessionId: input.workSessionId,
-          payload: { reason: input.reason },
-        });
-        eventDeliveryPending = false;
-      }
-    }
-  } catch (err) {
-    eventDeliveryPending = true;
-    const errMsg = err instanceof Error ? err.message : String(err);
-    if (txOutcome.reservation && txOutcome.envelope) {
-      try {
-        store.markEventDeliveryStatus(txOutcome.reservation.id, true, errMsg, txOutcome.envelope.eventId);
-      } catch { /* business outcome & pending envelope remain intact */ }
+  if (txOutcome.envelope && txOutcome.deliveryRevision !== undefined) {
+    const delivered = deliverAdmissionEventEnvelope({
+      store,
+      eventStore: input.eventStore,
+      envelope: txOutcome.envelope,
+      expectedDeliveryRevision: txOutcome.deliveryRevision,
+      afterCommitBeforeEvent: input.afterCommitBeforeEvent,
+    });
+    const latest = store.get(txOutcome.envelope.reservationId);
+    eventDeliveryPending = delivered.kind !== "delivered" || Boolean(latest?.eventDeliveryPending);
+  } else if (input.eventStore) {
+    try {
+      input.afterCommitBeforeEvent?.();
+      input.eventStore.appendEvent({
+        type: "admission.reservation.compensated",
+        sessionId: input.workSessionId,
+        payload: { reason: input.reason },
+      });
+      eventDeliveryPending = false;
+    } catch {
+      eventDeliveryPending = true;
     }
   }
 

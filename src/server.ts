@@ -51,7 +51,7 @@ import { createStartupReconciliation, inspectWorkflowLifecycleRecovery } from ".
 import { inspectServerProviderConfigReadiness } from "./deployment/qualification-window.js";
 import { createShutdownController, McpDrainIncompleteError } from "./server/shutdown.js";
 import { createAcpRuntime } from "./server/acp-runtime.js";
-import { getAdmissionRecoveryHealth, recoverAbandonedAdmissionReservations } from "./mcp-origin/admission-reservations.js";
+import { evaluateAdmissionExecutionEligibility, getAdmissionRecoveryHealth, recoverAbandonedAdmissionReservations } from "./mcp-origin/admission-reservations.js";
 import {
   RuntimeQualificationReceiptStore,
   resolveRuntimeQualificationAuthority,
@@ -1112,6 +1112,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     requireQualifiedToolSurface: config.deploymentProfile === "webui_supervised",
     isQualificationFixtureWorkSession: (workSessionId) =>
       workSessions.get(workSessionId)?.submittedBy === "webui-qualification",
+    checkAdmissionEligibility: (workSessionId) => evaluateAdmissionExecutionEligibility(db, workSessionId),
   });
   reviewerTurnDispatcherRef = reviewerTurnDispatcher;
   reviewerTurnDispatcher.start();
