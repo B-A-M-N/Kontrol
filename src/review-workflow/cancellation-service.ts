@@ -122,8 +122,7 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
 
       workSessions.updateStatus(input.sessionId, "cancelled");
       reviewRoutes?.closeThreadForSession(input.sessionId);
-      // Corrective Review F: Emit the replayable `cancelled` terminal notice
-      // ONLY when cancellation actually finalizes (NEVER during `cancelling`).
+      // Emit replayable `cancelled` terminal notice only on final cancellation.
       createOriginReturnInboxStore(db).enqueueCancelledTerminalNotice(input.sessionId, input.reason ?? "cancelled");
       try {
         db.sqlite.prepare(`
@@ -206,10 +205,7 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
         input.sessionId,
         input.reason ?? "session cancelled",
       );
-      // Corrective Review F: During `cancelling`, immediately fence all open
-      // per-origin return inbox claims/deliveries so no late claim or write
-      // succeeds, WITHOUT emitting a premature `cancelled` terminal notice.
-      // The terminal notice is emitted exclusively inside `finalizeCancellation()`.
+      // Fence open origin return inbox claims/deliveries during `cancelling` (terminal notice waits for finalize).
       createOriginReturnInboxStore(db).fenceForCancelling(input.sessionId);
 
       // 1. Fence participant task claim atomically inside the cancellation transaction

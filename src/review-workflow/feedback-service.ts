@@ -9,7 +9,6 @@ import type { EventStoreEvent } from "../event-log.js";
 import type { ReviewHandoff } from "../review-handoff/route-store.js";
 import type { InvocationSettlementReceipt } from "../reviewer-invocation/types.js";
 import { commitPreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
-import { enqueueExternalWorkflowEvent } from "../reviewer-invocation/external-events.js";
 import { recordInvocationSettlementReceiptTx, settleInvocationInFeedbackTx, type SettledInvocationTxState } from "./invocation-settlement-tx.js";
 import { validateFeedbackPreflight } from "./feedback-validation.js";
 import { assertFeedbackCommitAuthority } from "./direct-audit-approval.js";
@@ -17,12 +16,15 @@ import { requireCurrentReviewClaim } from "./review-claim-authority.js";
 import { WorkflowError, type ProvideFeedbackInput, type ProvideFeedbackResult, type ReviewWorkflowDeps } from "./types.js";
 import { buildBeforeCommitPayload, buildFeedbackEventPayload, buildTerminalFeedbackEventPayload, projectFeedbackResponse } from "./feedback-response-projection.js";
 import { approvalLeaseBlock, withWorkspaceBoundary } from "./workspace-boundary.js";
-import { createMcpOriginStore } from "../mcp-origin/origin-store.js";
-import { createOriginReturnInboxStore } from "../mcp-origin/return-inbox-store.js";
 import { isMigrationConflictBlocked } from "../mcp-origin/migration-conflicts.js";
-import type { ContinuationTargetKind } from "../mcp-origin/types.js";
-import { shouldTolerateMissingTable } from "../db/schema-state.js";
-import { isMissingTableError } from "./cancellation-proof.js";
+import {
+  commitPreparedOriginTransferTx,
+  enqueueOriginContinuationDeliveryTx,
+  enqueueTerminalOriginNoticeTx,
+  resolveContinuationTargetKindTx,
+  resolveSubmissionOriginContextTx,
+  settleParticipantClaimsOnTerminalFeedbackTx,
+} from "./feedback-origin-delivery.js";
 
 export function createFeedbackService(deps: ReviewWorkflowDeps) {
   const {
@@ -152,114 +154,23 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
         }),
       });
 
-      const originStore = createMcpOriginStore(db);
-      const originInbox = createOriginReturnInboxStore(db);
-      // P0-2 & P0-3 & Corrective Review E: Derive default return target strictly
-      // from the immutable `submission_origin_links` record of the submission
-      // being reviewed (NEVER last caller, active workspace, agent name, or
-      // browser conversation). Allow a binding_generation bump ONLY on that
-      // exact same originId; fail closed if a reviewed client session lacks
-      // an immutable link or carries conflicting target evidence.
-      const submissionOriginLink = originStore.getSubmissionOriginLink(input.submissionId);
-      const liveSessionForOrigin = workSessions.get(input.sessionId) ?? session;
-      const isReviewedClientOriginSession = Boolean(liveSessionForOrigin.activeOriginId || liveSessionForOrigin.authorOriginId);
-      if (isReviewedClientOriginSession && !correlatedRun && !submissionOriginLink) {
-        // Check if this is an intentional legacy pre-165 submission vs a corrupted/missing link.
-        if (liveSessionForOrigin.requiredReviewTarget || liveSessionForOrigin.workflowMode === "kontrol_enforced") {
-          throw new WorkflowError(
-            `Immutable submission_origin_links record missing for submission ${input.submissionId} on enforced MCP-origin session ${input.sessionId}.`,
-            "conflict",
-            409,
-          );
-        }
-      }
-      const linkedOriginId = submissionOriginLink?.originId;
-      const defaultOriginId = linkedOriginId
-        ?? (!correlatedRun ? (liveSessionForOrigin.activeOriginId ?? liveSessionForOrigin.authorOriginId) : undefined);
-      const defaultOriginRecord = defaultOriginId ? originStore.getOrigin(defaultOriginId) : undefined;
-      if (linkedOriginId && defaultOriginRecord && defaultOriginRecord.id !== linkedOriginId) {
-        throw new WorkflowError(
-          `Origin link mismatch for submission ${input.submissionId}: expected ${linkedOriginId}.`,
-          "conflict",
-          409,
-        );
-      }
-      // Allow generation bump ONLY on the same originId (e.g. after owner rebind).
-      const defaultOriginGeneration = (defaultOriginRecord && defaultOriginRecord.id === defaultOriginId)
-        ? Math.max(defaultOriginRecord.bindingGeneration, submissionOriginLink?.bindingGeneration ?? 1)
-        : (submissionOriginLink?.bindingGeneration ?? liveSessionForOrigin.activeOriginGeneration ?? 1);
-
+      const originCtx = resolveSubmissionOriginContextTx(deps, input, session, correlatedRun);
       let originDeliveryId: string | undefined;
       let destinationOriginId: string | undefined;
       let destinationOriginGeneration: number | undefined;
 
       if (input.verdict !== "changes_requested") {
-        // P0-3 #1: Approval and rejection need replayable terminal notices for
-        // MCP origins without creating a corrective work item.
-        if (defaultOriginId && !correlatedRun) {
-          const notice = originInbox.enqueueTerminalNotice({
-            workSessionId: input.sessionId,
-            workspaceSessionId: session.workspaceSessionId,
-            feedbackId: feedback.id,
-            sourceSubmissionId: input.submissionId,
-            reviewEpoch: currentPending.reviewEpoch,
-            verdict: input.verdict === "approve" ? "approve" : "reject",
-            destinationOriginId: defaultOriginId,
-            destinationGeneration: defaultOriginGeneration,
-            snapshotKind: currentPending.snapshotKind,
-            snapshotRef: currentPending.snapshotRef ?? currentPending.snapshotCommit,
-            reviewedDiffHash: currentPending.diffSha256,
-            summaryText: input.comments,
-          });
-          originDeliveryId = notice.id;
-          destinationOriginId = notice.destinationOriginId;
-          destinationOriginGeneration = notice.destinationGeneration;
-        }
+        ({ originDeliveryId, destinationOriginId, destinationOriginGeneration } = enqueueTerminalOriginNoticeTx(
+          originCtx, input, session, currentPending, feedback.id, correlatedRun,
+        ));
         appendWorkflowEvent({
           type: input.verdict === "approve" ? "agent.run.approved" : "agent.run.rejected",
           sessionId: input.sessionId,
-          payload: buildTerminalFeedbackEventPayload(input, {
-            runId: correlatedRun?.runId,
-            effectiveReviewerId,
-          }),
+          payload: buildTerminalFeedbackEventPayload(input, { runId: correlatedRun?.runId, effectiveReviewerId }),
         });
-        const completedAtIso = new Date().toISOString();
-        enqueueExternalWorkflowEvent(db.sqlite, {
-          eventId: `ws_completed_${input.sessionId}_${nextStatus}`,
-          eventType: "work_session.completed",
-          classification: "lifecycle",
-          workSessionId: input.sessionId,
-          workspaceSessionId: session.workspaceSessionId,
-          aggregateId: input.sessionId,
-          aggregateRevision: currentPending.reviewEpoch,
-          occurredAt: completedAtIso,
-          ...(committedHandoff?.routeId ? { routeId: committedHandoff.routeId } : {}),
-          ...(committedHandoff?.routeEpoch !== undefined ? { routeEpoch: committedHandoff.routeEpoch } : {}),
-          payload: {
-            status: nextStatus,
-            verdict: input.verdict,
-            submissionId: input.submissionId,
-            reviewEpoch: currentPending.reviewEpoch,
-          },
-        });
-        // F-024: Atomically transition any active federated participant task claim
-        // inside the same terminal feedback commit transaction.
-        try {
-          const nowIso = new Date().toISOString();
-          const claimTerminalStatus = input.verdict === "approve" ? "completed" : "released";
-          db.sqlite.prepare(`
-            update participant_task_claims
-               set status = ?,
-                   uncertain_termination = 0,
-                   lease_expires_at = ?,
-                   updated_at = ?
-             where work_session_id = ?
-               and status not in ('completed', 'cancelled')
-          `).run(claimTerminalStatus, nowIso, nowIso, input.sessionId);
-        } catch (err) {
-          // Safe fallback ONLY for isolated tests on pre-v145 schemas without participant_task_claims.
-          if (!isMissingTableError(err, "participant_task_claims")) throw err;
-        }
+        settleParticipantClaimsOnTerminalFeedbackTx(
+          db, input.sessionId, session.workspaceSessionId, input.submissionId, currentPending.reviewEpoch, nextStatus, input.verdict, committedHandoff,
+        );
       }
 
       let continuationId: string | undefined;
@@ -267,18 +178,12 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
       let committedWorkerHandoff: ProvideFeedbackResult["workerHandoff"];
       if (input.verdict === "changes_requested") {
         let transferId: string | undefined;
-        let resolvedOriginId = defaultOriginId;
-        let resolvedOriginGeneration = defaultOriginGeneration;
+        let resolvedOriginId = originCtx.defaultOriginId;
+        let resolvedOriginGeneration = originCtx.defaultOriginGeneration;
 
         if (input.preparedHandoff) {
           const handoffCommitted = commitPreparedWorkSessionHandoff(
-            {
-              workSessions,
-              agentRegistry,
-              eventStore,
-              continuationManager,
-              missionLedger,
-            },
+            { workSessions, agentRegistry, eventStore, continuationManager, missionLedger },
             input.preparedHandoff,
             appendWorkflowEvent,
           );
@@ -291,180 +196,14 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
           };
           transferId = handoffCommitted.transferId;
         } else if (input.preparedOriginTransfer) {
-          // P0-5 + Corrective Review D: Explicit reviewer-authorized transfer to
-          // a verified alternate MCP origin. Revalidate destination origin binding
-          // and accepted transfer invitation INSIDE the feedback commit tx, freeze
-          // source origin, keep author_origin_id immutable, update active_origin_id
-          // /generation, mark invitation committed, and move open inbox deliveries.
-          const tr = input.preparedOriginTransfer;
-          const destOriginLive = originStore.getOrigin(tr.toOriginId);
-          if (
-            !destOriginLive
-            || destOriginLive.status !== "active"
-            || destOriginLive.workSessionId !== input.sessionId
-            || destOriginLive.bindingGeneration !== tr.toOriginGeneration
-          ) {
-            throw new WorkflowError(
-              `Origin transfer failed: destination origin ${tr.toOriginId} (gen ${tr.toOriginGeneration}) is no longer active on session ${input.sessionId}.`,
-              "conflict",
-              409,
-            );
-          }
-          // Corrective Review 95884e88 Item 4: Require an accepted, unexpired
-          // owner transfer invitation even when invoked directly outside the
-          // bridge, validate the entire exact tuple, and persist committed_transfer_id.
-          if (!tr.invitationId) {
-            throw new WorkflowError(
-              `Origin transfer failed: an accepted owner transfer invitation (invitationId) is mandatory for MCP origin transfers.`,
-              "conflict",
-              409,
-            );
-          }
-          const invCommitted = originStore.markTransferInvitationCommitted({
-            invitationId: tr.invitationId,
-            transferId: tr.transferId,
-            workSessionId: input.sessionId,
-            fromOriginId: tr.fromOriginId,
-            fromOriginGeneration: tr.fromOriginGeneration,
-            toOriginId: tr.toOriginId,
-            toOriginGeneration: tr.toOriginGeneration,
-          });
-          if (!invCommitted) {
-            throw new WorkflowError(
-              `Origin transfer failed: transfer invitation ${tr.invitationId} is missing, expired, mismatched, or no longer accepted.`,
-              "conflict",
-              409,
-            );
-          }
-          // Mark any matching durable transfer intent as committed inside the same tx.
-          try {
-            const nowCommitIso = new Date().toISOString();
-            db.sqlite.prepare(`
-              update origin_transfer_intents
-                 set state = 'committed', updated_at = ?
-               where id = ? and work_session_id = ? and state = 'quiescing_source'
-            `).run(nowCommitIso, tr.transferId, input.sessionId);
-          } catch (err) {
-            if (!shouldTolerateMissingTable(db, err, "origin_transfer_intents", 166)) throw err;
-          }
-          const frozen = originStore.markOriginStatus({
-            originId: tr.fromOriginId,
-            expectedGeneration: tr.fromOriginGeneration,
-            status: "transferred",
-          });
-          if (!frozen) {
-            throw new WorkflowError(
-              `Origin transfer failed: source origin ${tr.fromOriginId} (gen ${tr.fromOriginGeneration}) changed concurrently.`,
-              "conflict",
-              409,
-            );
-          }
-          workSessions.updateOriginBinding?.(input.sessionId, {
-            activeOriginId: tr.toOriginId,
-            activeOriginGeneration: tr.toOriginGeneration,
-          });
-          originInbox.transferOpenDeliveries({
-            workSessionId: input.sessionId,
-            fromOriginId: tr.fromOriginId,
-            toOriginId: tr.toOriginId,
-            toOriginGeneration: tr.toOriginGeneration,
-            transferId: tr.transferId,
-          });
-          appendWorkflowEvent({
-            type: "session.handoff",
-            sessionId: input.sessionId,
-            payload: {
-              transferId: tr.transferId,
-              ...(tr.invitationId ? { invitationId: tr.invitationId } : {}),
-              fromOriginId: tr.fromOriginId,
-              fromOriginGeneration: tr.fromOriginGeneration,
-              toOriginId: tr.toOriginId,
-              toOriginGeneration: tr.toOriginGeneration,
-              reason: tr.reason,
-              state: "committed",
-              contextTransferPacket: tr.contextTransferPacket,
-              contextTransferSha256: tr.contextTransferSha256,
-            },
-          });
-          appendWorkflowEvent({
-            type: "session.handoff.state",
-            sessionId: input.sessionId,
-            payload: {
-              transferId: tr.transferId,
-              fromOriginId: tr.fromOriginId,
-              toOriginId: tr.toOriginId,
-              state: "committed",
-            },
-          });
-          resolvedOriginId = tr.toOriginId;
-          resolvedOriginGeneration = tr.toOriginGeneration;
-          transferId = tr.transferId;
-          committedWorkerHandoff = {
-            fromAgent: tr.fromOriginId,
-            toAgent: tr.toOriginId,
-            toAgentId: tr.toOriginId,
-            status: "requested",
-            transferId: tr.transferId,
-          };
+          const committed = commitPreparedOriginTransferTx(deps, originCtx, input, appendWorkflowEvent);
+          resolvedOriginId = committed.resolvedOriginId;
+          resolvedOriginGeneration = committed.resolvedOriginGeneration;
+          transferId = committed.transferId;
+          committedWorkerHandoff = committed.committedWorkerHandoff;
         }
 
-        // P0-3 #1 + Corrective Review E: Persist typed durable return target for
-        // EVERY continuation. Never swallow arbitrary SQL errors; only ignore
-        // missing-table errors on isolated pre-migration schemas. Fail closed on
-        // conflicting target evidence (e.g. both an MCP origin link and an ACP run
-        // unless an explicit handoff resolved the target).
-        const isPeerPull = (() => {
-          try {
-            const row = db.sqlite.prepare(
-              "select 1 from scheduled_jobs where work_session_id = ? and dispatch_target = 'peer_pull' limit 1",
-            ).get(input.sessionId);
-            return Boolean(row);
-          } catch (err) {
-            if (isMissingTableError(err, "scheduled_jobs")) return false;
-            throw err;
-          }
-        })();
-        const isParticipantSession = (() => {
-          try {
-            const row = db.sqlite.prepare(
-              "select assigned_participant_id as pid from work_sessions where id = ? limit 1",
-            ).get(input.sessionId) as { pid?: string | null } | undefined;
-            return Boolean(row?.pid);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/no such column:\s*assigned_participant_id/i.test(msg)) return false;
-            throw err;
-          }
-        })();
-        if (!input.preparedOriginTransfer && !input.preparedHandoff) {
-          const conflictingTargets = [
-            Boolean(isPeerPull),
-            Boolean(correlatedRun && !isPeerPull),
-            Boolean(submissionOriginLink && !correlatedRun && !isPeerPull),
-            Boolean(isParticipantSession && !correlatedRun && !isPeerPull && !submissionOriginLink),
-          ].filter(Boolean).length;
-          if (conflictingTargets > 1 || (Boolean(submissionOriginLink) && Boolean(correlatedRun))) {
-            throw new WorkflowError(
-              `Ambiguous continuation return target for session ${input.sessionId}: conflicting origin/run/participant evidence.`,
-              "conflict",
-              409,
-            );
-          }
-        }
-        const targetKind: ContinuationTargetKind = input.preparedOriginTransfer
-          ? "mcp_origin"
-          : input.preparedHandoff
-            ? "acp_attempt"
-            : isPeerPull
-              ? "peer_pull"
-              : correlatedRun
-                ? "acp_attempt"
-                : resolvedOriginId
-                  ? "mcp_origin"
-                  : isParticipantSession
-                    ? "participant"
-                    : "legacy_unknown";
-
+        const targetKind = resolveContinuationTargetKindTx(deps, input, originCtx, correlatedRun, resolvedOriginId);
         createdContinuation = continuationManager.create({
           sessionId: input.sessionId,
           reviewId: feedback.id,
@@ -485,53 +224,29 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
         });
         continuationId = createdContinuation.id;
 
-        if (targetKind === "mcp_origin" && resolvedOriginId) {
-          const delivery = originInbox.enqueueContinuationDelivery({
-            workSessionId: input.sessionId,
-            workspaceSessionId: session.workspaceSessionId,
+        ({ originDeliveryId, destinationOriginId, destinationOriginGeneration } = enqueueOriginContinuationDeliveryTx(
+          originCtx, input, session, currentPending, {
             continuationId: createdContinuation.id,
             feedbackId: feedback.id,
-            sourceSubmissionId: input.submissionId,
-            reviewEpoch: currentPending.reviewEpoch,
-            verdict: input.verdict,
-            destinationOriginId: resolvedOriginId,
-            destinationGeneration: resolvedOriginGeneration,
-            transferId,
-            allowedNextActions: resolvedAllowed,
-            requiredActions: input.requiredActions ?? [],
-            promptRef: createdContinuation.id,
-            snapshotKind: currentPending.snapshotKind,
-            snapshotRef: currentPending.snapshotRef ?? currentPending.snapshotCommit,
-            reviewedDiffHash: currentPending.diffSha256,
-            summaryText: input.comments,
-          });
-          originDeliveryId = delivery.id;
-          destinationOriginId = delivery.destinationOriginId;
-          destinationOriginGeneration = delivery.destinationGeneration;
-        }
-
-        appendWorkflowEvent({
-          type: "continuation.created",
-          sessionId: input.sessionId,
-          payload: {
-            continuationId: createdContinuation.id,
-            runId: correlatedRun?.runId,
             targetKind,
-            ...(destinationOriginId ? { destinationOriginId, destinationOriginGeneration, originDeliveryId } : {}),
+            resolvedOriginId,
+            resolvedOriginGeneration,
+            transferId,
+            resolvedAllowed,
           },
-        });
+        ));
+        const contPayload = {
+          continuationId: createdContinuation.id,
+          runId: correlatedRun?.runId,
+          targetKind,
+          ...(destinationOriginId ? { destinationOriginId, destinationOriginGeneration, originDeliveryId } : {}),
+        };
+        appendWorkflowEvent({ type: "continuation.created", sessionId: input.sessionId, payload: contPayload });
         dispatchOutbox?.enqueue({
           eventType: "continuation.ready",
           aggregateId: createdContinuation.id,
           aggregateRevision: createdContinuation.reviewEpoch,
-          payload: {
-            sessionId: input.sessionId,
-            runId: correlatedRun?.runId,
-            continuationId: createdContinuation.id,
-            revision: createdContinuation.reviewEpoch,
-            targetKind,
-            ...(destinationOriginId ? { destinationOriginId, destinationOriginGeneration, originDeliveryId } : {}),
-          },
+          payload: { sessionId: input.sessionId, revision: createdContinuation.reviewEpoch, ...contPayload },
         });
       }
 

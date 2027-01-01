@@ -372,22 +372,36 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   };
   const workspaceAppResources = createWorkspaceAppResourceServer(config, workspaceAppResourceMetrics, mcpResourceAdmission);
   const serveWorkspaceAppResource = workspaceAppResources.serve;
-  // K-REV-013: instance-scoped authority bus — the OAuth provider publishes
-  // committed changes through it and the MCP lifecycle subscribes on it. Two
-  // server instances in one process never observe each other.
-  const oauthAuthorityBus = createOAuthAuthorityBus();
-  const { oauthEnabled, oauthProvider, bearerAuth, publicBearerAuth, resourceServerUrl, oauthRouter } = deriveAuth(config, oauthAuthorityBus);
-  const { app } = createHttpApp({ config, oauthProvider, resourceServerUrl, bearerAuth, oauthRouter });
   // ONE shared DB handle for every manager + the review workflow service, so the
   // workflow can commit state + event log in a SINGLE transaction (P1 #15).
-  // P0.3: deployment identity flows from the entrypoint-resolved context via
-  // config — the DB layer never reads process.env.
+  // P0.3 & Gate-2 production-copy migration finding: open and migrate the
+  // database WITH the entrypoint-resolved deployment context BEFORE deriveAuth()
+  // initializes SqliteOAuthStore, otherwise OAuth-mode upgrades from an older
+  // schema fail closed in SqliteOAuthStore before deployment authority runs.
   const db: DatabaseHandle = openDatabase(config.stateDir, {
     deploymentId: deploymentContext.deploymentId,
     expectedSchemaVersion: deploymentContext.expectedSchemaVersion,
     expectedBuildId: deploymentContext.expectedBuildId ?? (buildMeta.buildId ? brandBuildId(buildMeta.buildId) : undefined),
     stateAccess: config.stateAccess,
   });
+  // K-REV-013: instance-scoped authority bus — the OAuth provider publishes
+  // committed changes through it and the MCP lifecycle subscribes on it. Two
+  // server instances in one process never observe each other.
+  const oauthAuthorityBus = createOAuthAuthorityBus();
+  let oauthEnabled: boolean;
+  let oauthProvider: ReturnType<typeof deriveAuth>["oauthProvider"];
+  let bearerAuth: ReturnType<typeof deriveAuth>["bearerAuth"];
+  let publicBearerAuth: ReturnType<typeof deriveAuth>["publicBearerAuth"];
+  let resourceServerUrl: ReturnType<typeof deriveAuth>["resourceServerUrl"];
+  let oauthRouter: ReturnType<typeof deriveAuth>["oauthRouter"];
+  let app: ReturnType<typeof createHttpApp>["app"];
+  try {
+    ({ oauthEnabled, oauthProvider, bearerAuth, publicBearerAuth, resourceServerUrl, oauthRouter } = deriveAuth(config, oauthAuthorityBus));
+    ({ app } = createHttpApp({ config, oauthProvider, resourceServerUrl, bearerAuth, oauthRouter }));
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   // K-WAKE-R4-005, R4-006, R5-005 & K-WAKE-R6-001: Owner-only local HTTP routes.
   // Authenticates strictly via explicitly configured `config.oauth.ownerToken` OR
   // an OAuth access token explicitly carrying `kontrol:owner` AND NO reviewer/worker

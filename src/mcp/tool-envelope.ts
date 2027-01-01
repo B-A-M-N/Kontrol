@@ -64,7 +64,7 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     if (connectionContext) {
       const scopeKey = connectionContext.mcpSessionId ?? mcpOwnerContextId(connectionContext);
       if (scopeKey) {
-        const direct = workspaces.getCurrentWorkSessionId(workspaceId, scopeKey);
+        const direct = workspaces.getCurrentWorkSessionId?.(workspaceId, scopeKey);
         if (direct) return direct;
       }
       // After a server restart or client reconnect, an MCP client presenting a

@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -79,9 +79,15 @@ function validImplementationReport(summary: string, filePath: string, verificati
   };
 }
 
+function mkCanonicalTemp(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  return typeof realpathSync.native === "function" ? realpathSync.native(dir) : realpathSync(dir);
+}
+
 function initGitRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: dir });
   const id = resolveTestGitIdentity();
   execFileSync("git", ["config", "user.name", id.name], { cwd: dir });
   execFileSync("git", ["config", "user.email", id.email], { cwd: dir });
@@ -124,7 +130,7 @@ function makeLiveWaiters(): LiveWaiterRegistry {
 }
 
 function createHarness(opts: HarnessOptions = {}) {
-  const root = opts.existingRoot ?? mkdtempSync(join(tmpdir(), "kontrol-mcp-return-"));
+  const root = opts.existingRoot ?? mkCanonicalTemp("kontrol-mcp-return-");
   const wsDir = opts.existingWsDir ?? join(root, "workspace");
   const stateDir = opts.existingStateDir ?? join(root, "state");
   mkdirSync(stateDir, { recursive: true });
@@ -890,7 +896,7 @@ async function testGate3IdentityIsolation(): Promise<void> {
 // Gate 4: Disconnect & server restart recovery at every boundary + cursor validation
 // ============================================================================
 async function testGate4RecoveryAndCursorValidation(): Promise<void> {
-  const root = mkdtempSync(join(tmpdir(), "kontrol-gate4-"));
+  const root = mkCanonicalTemp("kontrol-gate4-");
   const wsDir = join(root, "workspace");
   const stateDir = join(root, "state");
   let h = createHarness({ existingRoot: root, existingWsDir: wsDir, existingStateDir: stateDir });
@@ -1028,7 +1034,7 @@ async function testGate4RecoveryAndCursorValidation(): Promise<void> {
       clientMutationId: subKey,
       implementationReport: validImplementationReport("Revision 42 submitted after full restart recovery.", "app.ts"),
     });
-    assert.equal(sub2First.isError, undefined);
+    assert.equal(sub2First.isError, undefined, `sub2First failed: ${JSON.stringify(sub2First)}`);
 
     const sub2Retry = await client.call("submit_for_review", {
       sessionId,

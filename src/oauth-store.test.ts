@@ -206,6 +206,9 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 162, name: "o24-continuation-consumption-and-reconciliation" },
       { version: 163, name: "approval-requester-credential-fence" },
       { version: 164, name: "work-session-execution-bindings" },
+      { version: 165, name: "enforced-mcp-review-origins-and-return-inbox" },
+      { version: 166, name: "enforced-mcp-review-recovery-intents-and-reconciliation" },
+      { version: 167, name: "admission-reconciliation-quarantine-and-event-fencing" },
     ]);
   } finally {
     database.close();

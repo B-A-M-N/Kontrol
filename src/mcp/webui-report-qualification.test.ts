@@ -732,10 +732,18 @@ try {
         },
       });
       assert.ok(!doneDirectRes.isError, JSON.stringify(doneDirectRes));
-      const doneDirectId = (doneDirectRes.structuredContent as { sessionId: string }).sessionId;
+      const doneDirectMeta = doneDirectRes.structuredContent as {
+        sessionId: string;
+        origin?: { originId?: string; bindingGeneration?: number };
+      };
+      const doneDirectId = doneDirectMeta.sessionId;
+      const doneDirectOriginId = doneDirectMeta.origin?.originId ?? workSessions.get(doneDirectId)?.activeOriginId;
       await reviewWorkflow.submitForReview({
         workSessionId: doneDirectId,
         invocationOrigin: "client",
+        ...(doneDirectOriginId
+          ? { originBinding: { originId: doneDirectOriginId, originGeneration: doneDirectMeta.origin?.bindingGeneration ?? 1 } }
+          : {}),
         message: "Done.",
         snapshotKind: source.kind,
         snapshotRef: source.ref,
@@ -887,10 +895,18 @@ try {
         },
       });
       assert.ok(!directImplRes.isError, JSON.stringify(directImplRes));
-      const directImplId = (directImplRes.structuredContent as { sessionId: string }).sessionId;
+      const directImplMeta = directImplRes.structuredContent as {
+        sessionId: string;
+        origin?: { originId?: string; bindingGeneration?: number };
+      };
+      const directImplId = directImplMeta.sessionId;
+      const directImplOriginId = directImplMeta.origin?.originId ?? workSessions.get(directImplId)?.activeOriginId;
       await reviewWorkflow.submitForReview({
         workSessionId: directImplId,
         invocationOrigin: "client",
+        ...(directImplOriginId
+          ? { originBinding: { originId: directImplOriginId, originGeneration: directImplMeta.origin?.bindingGeneration ?? 1 } }
+          : {}),
         message: "Direct implementation report: updated helper and documented verification.",
         snapshotKind: source.kind,
         snapshotRef: source.ref,
