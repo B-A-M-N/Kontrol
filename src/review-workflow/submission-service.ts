@@ -671,6 +671,16 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             409,
           );
         }
+        if (
+          continuationBinding.reviewEpoch !== undefined
+          && boundContinuation.reviewEpoch !== continuationBinding.reviewEpoch
+        ) {
+          throw new WorkflowError(
+            `Continuation "${boundContinuation.id}" belongs to review epoch ${boundContinuation.reviewEpoch}, not ${continuationBinding.reviewEpoch}.`,
+            "conflict",
+            409,
+          );
+        }
         if (latestFeedback && latestFeedback.verdict === "changes_requested" && boundContinuation.reviewId !== latestFeedback.id) {
           throw new WorkflowError(
             `Continuation "${boundContinuation.id}" references stale feedback "${boundContinuation.reviewId}"; latest changes_requested feedback is "${latestFeedback.id}".`,

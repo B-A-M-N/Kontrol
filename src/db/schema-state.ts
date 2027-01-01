@@ -95,7 +95,7 @@ export function resolveAppliedSchemaState(
     // Detect downgraded ledger paired with newer physical schema tables (K166-12).
     if (maxVersion < 165) {
       const v165Table = db.sqlite.prepare(
-        "select name from sqlite_master where type = 'table' and name in ('continuation_migration_conflicts', 'work_session_admission_reservations', 'origin_transfer_intents') limit 1",
+        "select name from sqlite_master where type = 'table' and name in ('mcp_client_origins', 'origin_return_inbox', 'submission_origin_links', 'origin_credential_exchanges', 'origin_transfer_invitations', 'continuation_migration_conflicts', 'work_session_admission_reservations', 'origin_transfer_intents') limit 1",
       ).get() as { name?: string } | undefined;
       if (v165Table?.name) {
         return {

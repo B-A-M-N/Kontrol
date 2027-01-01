@@ -12,6 +12,7 @@ export function quarantineEventIfAdmissionIneligible(
   input: ReviewerTurnDispatcherInput,
   event: DispatchOutboxEvent,
   eventClaim: OutboxClaim,
+  retryDelayMs = 60_000,
 ): boolean {
   const workSessionId = typeof event.payload.workSessionId === "string"
     ? event.payload.workSessionId
@@ -19,10 +20,16 @@ export function quarantineEventIfAdmissionIneligible(
       ? event.payload.sessionId
       : undefined;
   if (!workSessionId || !input.checkAdmissionEligibility) return false;
-  const admElig = input.checkAdmissionEligibility(workSessionId);
-  if (admElig.allowed) return false;
-  input.outbox.markSuspended(eventClaim, `admission_quarantined:${admElig.reason}: ${admElig.detail}`);
-  return true;
+  try {
+    const admElig = input.checkAdmissionEligibility(workSessionId);
+    if (admElig.allowed) return false;
+    input.outbox.markSuspended(eventClaim, `admission_quarantined:${admElig.reason}: ${admElig.detail}`);
+    return true;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    input.outbox.markFailed(eventClaim, `admission_eligibility_check_failed:${msg}`, retryDelayMs);
+    return true;
+  }
 }
 
 export function quarantineTurnClaimIfAdmissionIneligible(

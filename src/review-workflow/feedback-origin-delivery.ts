@@ -115,6 +115,38 @@ export function commitPreparedOriginTransferTx(
   committedWorkerHandoff: NonNullable<ProvideFeedbackResult["workerHandoff"]>;
 } {
   const tr = input.preparedOriginTransfer!;
+  if (tr.expectedSubmissionId && tr.expectedSubmissionId !== input.submissionId) {
+    throw new WorkflowError(
+      `Origin transfer failed: prepared transfer is bound to submission ${tr.expectedSubmissionId}, not ${input.submissionId}.`,
+      "conflict",
+      409,
+    );
+  }
+  const liveSession = deps.workSessions.get(input.sessionId);
+  if (
+    !liveSession
+    || liveSession.activeOriginId !== tr.fromOriginId
+    || (liveSession.activeOriginGeneration ?? 1) !== tr.fromOriginGeneration
+  ) {
+    throw new WorkflowError(
+      `Origin transfer failed: source origin ${tr.fromOriginId} (gen ${tr.fromOriginGeneration}) is no longer the active origin for session ${input.sessionId}.`,
+      "conflict",
+      409,
+    );
+  }
+  const sourceOriginLive = originCtx.originStore.getOrigin(tr.fromOriginId);
+  if (
+    !sourceOriginLive
+    || sourceOriginLive.status !== "active"
+    || sourceOriginLive.workSessionId !== input.sessionId
+    || sourceOriginLive.bindingGeneration !== tr.fromOriginGeneration
+  ) {
+    throw new WorkflowError(
+      `Origin transfer failed: source origin ${tr.fromOriginId} (gen ${tr.fromOriginGeneration}) is no longer active on session ${input.sessionId}.`,
+      "conflict",
+      409,
+    );
+  }
   const destOriginLive = originCtx.originStore.getOrigin(tr.toOriginId);
   if (
     !destOriginLive

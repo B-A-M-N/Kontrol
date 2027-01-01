@@ -1096,6 +1096,11 @@ export function registerOriginOperatorTools(server: McpServer, config: BridgeCon
       if (workSessionId) {
         const access = requireWorkSessionMutation(config, workSessionId);
         if (access) return access;
+      } else if (config.connectionContext && !config.connectionContext.globalRecoveryCapability) {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: listing migration conflicts across all workspaces requires global recovery authority; specify workSessionId." }],
+          isError: true,
+        };
       }
       if (!config.db) return { content: [{ type: "text" as const, text: "Database unavailable." }], isError: true };
       const groups = listMigrationConflictGroups(config.db, { workSessionId, reviewId, includeResolved });

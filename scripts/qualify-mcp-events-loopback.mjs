@@ -784,16 +784,126 @@ async function main() {
       Boolean(cont?.id),
       `Continuation ${cont?.id ?? "missing"} claimed by original worker.`,
     );
-    continuations.markDelivered({
+    // Negative control C: a non-dispatched (still claimed) continuation MUST NOT
+    // satisfy expectedStatus: "dispatched" and MUST cause zero mutations!
+    const preNegSubCount = workSessions.getSubmissions(workSession.id).length;
+    let nonDispatchedRejected = false;
+    try {
+      await reviewWorkflow.submitForReview({
+        workSessionId: workSession.id,
+        diff: "",
+        diffSha256: sha256Hex(""),
+        snapshotKind: snap1.snapshotKind,
+        snapshotRef: snap1.snapshotRef,
+        changedFiles: [],
+        checkpointCoverage: snap1.coverage,
+        message: "Should fail: continuation not yet dispatched",
+        continuationBinding: {
+          continuationId: cont.id,
+          workSessionId: workSession.id,
+          feedbackId: cont.reviewId,
+          reviewEpoch: cont.reviewEpoch,
+          expectedStatus: "dispatched",
+          producerRunId: workerRunId,
+          producerAttemptNumber: 1,
+        },
+        producer: {
+          runId: workerRunId,
+          attemptNumber: 1,
+          agentId: workerAgentId,
+          executionIdentitySha256: execIdentitySha,
+        },
+      });
+    } catch (err) {
+      nonDispatchedRejected = /expected|dispatched|status/i.test(String(err));
+    }
+    assert.equal(nonDispatchedRejected, true, "non-dispatched continuation must be rejected when expectedStatus='dispatched'");
+    assert.equal(workSessions.getSubmissions(workSession.id).length, preNegSubCount, "rejected non-dispatched submission must cause zero mutations");
+    assert.equal(continuations.get(cont.id)?.status, "claimed", "rejected non-dispatched submission must not mutate continuation status");
+
+    const delivered = continuations.markDelivered({
       id: cont.id,
       expectedStatus: "claimed",
       claimOwner: workerAgentId,
       targetRunId: workerRunId,
     });
+    assert.equal(delivered, true, `markDelivered must succeed for continuation ${cont.id}`);
+    assert.equal(continuations.get(cont.id)?.status, "dispatched", `markDelivered must transition continuation ${cont.id} to dispatched`);
 
     // Worker independently modifies workspace in response to consumed feedback
     writeFileSync(join(repoDir, "feature.ts"), "export const version = 2;\n", "utf8");
     const snap2 = await checkpoints.reviewChanges({ workspaceId, root: ws.root, since: "workspace_open" });
+
+    // Negative control B1: stale reviewEpoch MUST be rejected with zero mutations!
+    let staleEpochRejected = false;
+    try {
+      await reviewWorkflow.submitForReview({
+        workSessionId: workSession.id,
+        diff: snap2.patch,
+        diffSha256: sha256Hex(snap2.patch),
+        snapshotKind: snap2.snapshotKind,
+        snapshotRef: snap2.snapshotRef,
+        changedFiles: snap2.files,
+        checkpointCoverage: snap2.coverage,
+        message: "Should fail: stale reviewEpoch",
+        continuationBinding: {
+          continuationId: cont.id,
+          workSessionId: workSession.id,
+          feedbackId: cont.reviewId,
+          reviewEpoch: cont.reviewEpoch + 99,
+          expectedStatus: "dispatched",
+          producerRunId: workerRunId,
+          producerAttemptNumber: 1,
+        },
+        producer: {
+          runId: workerRunId,
+          attemptNumber: 1,
+          agentId: workerAgentId,
+          executionIdentitySha256: execIdentitySha,
+        },
+      });
+    } catch (err) {
+      staleEpochRejected = /review epoch/i.test(String(err));
+    }
+    assert.equal(staleEpochRejected, true, "stale continuation reviewEpoch must be rejected");
+    assert.equal(workSessions.getSubmissions(workSession.id).length, preNegSubCount, "stale epoch rejection must cause zero submission mutations");
+    assert.equal(continuations.get(cont.id)?.status, "dispatched", "stale epoch rejection must not mutate continuation");
+
+    // Negative control B2: mismatched feedbackId cannot substitute for correct reviewEpoch!
+    let mismatchedFeedbackRejected = false;
+    try {
+      await reviewWorkflow.submitForReview({
+        workSessionId: workSession.id,
+        diff: snap2.patch,
+        diffSha256: sha256Hex(snap2.patch),
+        snapshotKind: snap2.snapshotKind,
+        snapshotRef: snap2.snapshotRef,
+        changedFiles: snap2.files,
+        checkpointCoverage: snap2.coverage,
+        message: "Should fail: mismatched feedbackId with valid reviewEpoch",
+        continuationBinding: {
+          continuationId: cont.id,
+          workSessionId: workSession.id,
+          feedbackId: "wsfb_wrong_feedback_id",
+          reviewEpoch: cont.reviewEpoch,
+          expectedStatus: "dispatched",
+          producerRunId: workerRunId,
+          producerAttemptNumber: 1,
+        },
+        producer: {
+          runId: workerRunId,
+          attemptNumber: 1,
+          agentId: workerAgentId,
+          executionIdentitySha256: execIdentitySha,
+        },
+      });
+    } catch (err) {
+      mismatchedFeedbackRejected = /belongs to feedback/i.test(String(err));
+    }
+    assert.equal(mismatchedFeedbackRejected, true, "mismatched feedbackId must be rejected even with matching reviewEpoch");
+    assert.equal(workSessions.getSubmissions(workSession.id).length, preNegSubCount, "mismatched feedback rejection must cause zero submission mutations");
+    assert.equal(continuations.get(cont.id)?.status, "dispatched", "mismatched feedback rejection must not mutate continuation");
+
     const sub2 = await reviewWorkflow.submitForReview({
       workSessionId: workSession.id,
       diff: snap2.patch,
@@ -808,6 +918,7 @@ async function main() {
         workSessionId: workSession.id,
         feedbackId: cont.reviewId,
         reviewEpoch: cont.reviewEpoch,
+        expectedStatus: "dispatched",
         producerRunId: workerRunId,
         producerAttemptNumber: 1,
       },

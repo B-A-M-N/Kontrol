@@ -85,6 +85,7 @@ export interface SubmissionContinuationBinding {
   continuationId: string;
   feedbackId: string;
   workSessionId: string;
+  reviewEpoch?: number;
   producerRunId?: string;
   producerAttemptNumber?: number;
   producerDispatchIdempotencyKey?: string;

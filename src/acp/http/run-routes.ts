@@ -292,7 +292,7 @@ export function registerRunRoutes(
               snapshotKind: review.snapshotKind,
               snapshotRef: review.snapshotRef,
               snapshotCommit: review.snapshotCommit,
-              invocationOrigin: "worker",
+              invocationOrigin: "review_barrier",
               producer: {
                 runId: run.runId,
                 attemptNumber: latestAttempt?.attemptNumber ?? run.attemptNumber ?? 1,

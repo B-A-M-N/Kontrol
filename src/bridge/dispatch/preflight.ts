@@ -14,8 +14,21 @@ import { reviewClaimContextId, reviewOwnerContextId } from "../shared.js";
 import { ExternalReviewerEnrollmentStore } from "../../reviewer-invocation/enrollment-store.js";
 import type { ReviewRoute } from "../../review-handoff/route-store.js";
 import { resolveDispatchTarget } from "./transport-resolution.js";
+import { evaluateAdmissionExecutionEligibility } from "../../mcp-origin/admission-reservations.js";
+
+export function admissionEligibilityError(config: BridgeConfig, workSessionId: string): string | undefined {
+  if (!config.db) return undefined;
+  const admElig = evaluateAdmissionExecutionEligibility(config.db, workSessionId);
+  return admElig.allowed ? undefined : `admission_quarantined (${admElig.reason}): ${admElig.detail}`;
+}
 
 export function dispatchQualificationGate(config: BridgeConfig, input: DurableDispatchInput): DurableDispatchResult | undefined {
+  if (input.workSessionId) {
+    const admErr = admissionEligibilityError(config, input.workSessionId);
+    if (admErr) {
+      return { status: "failed", workspaceSessionId: input.workspaceSessionId, workSessionId: input.workSessionId, error: "admission_quarantined", isError: true, text: admErr };
+    }
+  }
   const admission = checkQualificationWindowDispatchAdmission({
     stateDir: config.serverConfig?.stateDir,
     db: config.db,
@@ -123,6 +136,8 @@ export function assertInitialDispatchBoundary(config: BridgeConfig, input: Initi
       !validWorkSessionPolicy(session.completionPolicy, session.workflowMode) || workSessionDispatchBlockReason(session.status)) {
     throw new Error("Work-session authority or lifecycle changed before dispatch.");
   }
+  const admErr = admissionEligibilityError(config, input.workSessionId);
+  if (admErr) throw new Error(admErr);
   const lease = config.workSessions.getWorkspaceLeaseForSession(input.workSessionId);
   if ((input.leaseNonce || config.serverConfig) && (!lease || lease.leaseNonce !== input.leaseNonce || Date.parse(lease.expiresAt) <= Date.now())) {
     throw new Error("Workspace lease changed or expired before dispatch.");

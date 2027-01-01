@@ -734,16 +734,21 @@ try {
       assert.ok(!doneDirectRes.isError, JSON.stringify(doneDirectRes));
       const doneDirectMeta = doneDirectRes.structuredContent as {
         sessionId: string;
-        origin?: { originId?: string; bindingGeneration?: number };
+        originId?: unknown;
+        originGeneration?: unknown;
       };
       const doneDirectId = doneDirectMeta.sessionId;
-      const doneDirectOriginId = doneDirectMeta.origin?.originId ?? workSessions.get(doneDirectId)?.activeOriginId;
+      assert.equal(typeof doneDirectMeta.originId, "string", "WQ-11: start_work_session must return top-level originId");
+      assert.ok((doneDirectMeta.originId as string).length > 0, "WQ-11: top-level originId must be non-empty");
+      assert.equal(typeof doneDirectMeta.originGeneration, "number", "WQ-11: start_work_session must return top-level originGeneration");
+      assert.ok((doneDirectMeta.originGeneration as number) >= 1, "WQ-11: originGeneration must be >= 1");
       await reviewWorkflow.submitForReview({
         workSessionId: doneDirectId,
         invocationOrigin: "client",
-        ...(doneDirectOriginId
-          ? { originBinding: { originId: doneDirectOriginId, originGeneration: doneDirectMeta.origin?.bindingGeneration ?? 1 } }
-          : {}),
+        originBinding: {
+          originId: doneDirectMeta.originId as string,
+          originGeneration: doneDirectMeta.originGeneration as number,
+        },
         message: "Done.",
         snapshotKind: source.kind,
         snapshotRef: source.ref,
@@ -897,16 +902,21 @@ try {
       assert.ok(!directImplRes.isError, JSON.stringify(directImplRes));
       const directImplMeta = directImplRes.structuredContent as {
         sessionId: string;
-        origin?: { originId?: string; bindingGeneration?: number };
+        originId?: unknown;
+        originGeneration?: unknown;
       };
       const directImplId = directImplMeta.sessionId;
-      const directImplOriginId = directImplMeta.origin?.originId ?? workSessions.get(directImplId)?.activeOriginId;
+      assert.equal(typeof directImplMeta.originId, "string", "WQ-11: start_work_session must return top-level originId");
+      assert.ok((directImplMeta.originId as string).length > 0, "WQ-11: top-level originId must be non-empty");
+      assert.equal(typeof directImplMeta.originGeneration, "number", "WQ-11: start_work_session must return top-level originGeneration");
+      assert.ok((directImplMeta.originGeneration as number) >= 1, "WQ-11: originGeneration must be >= 1");
       await reviewWorkflow.submitForReview({
         workSessionId: directImplId,
         invocationOrigin: "client",
-        ...(directImplOriginId
-          ? { originBinding: { originId: directImplOriginId, originGeneration: directImplMeta.origin?.bindingGeneration ?? 1 } }
-          : {}),
+        originBinding: {
+          originId: directImplMeta.originId as string,
+          originGeneration: directImplMeta.originGeneration as number,
+        },
         message: "Direct implementation report: updated helper and documented verification.",
         snapshotKind: source.kind,
         snapshotRef: source.ref,

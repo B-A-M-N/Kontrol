@@ -177,11 +177,12 @@ transfer invitation (`create_origin_transfer_invitation`), authenticated
 acceptance by the destination agent (`accept_origin_transfer_invitation`), and
 reviewer `provide_review_feedback` with `handoff: { toOriginId, invitationId,
 expectedSourceGeneration, expectedDestinationGeneration }`, which freezes the
-stale source origin and blocks further workspace writes from it. `invitationId`
-identifies the owner-issued invitation accepted by the destination; the
-one-time invitation secret remains strictly in the host metadata channel
-(`_meta.hostTransferInvitation`) and must never appear in replayable request
-data or logs. Owner recovery
+stale source origin and blocks further workspace writes from it. `invitationId` identifies the owner-issued invitation accepted by the
+destination; `create_origin_transfer_invitation` delivers the one-time
+`invitationToken` exclusively in `_meta.hostTransferInvitation`, the
+destination presents it once to `accept_origin_transfer_invitation`, and
+Kontrol strips/redacts all secret values before persisting durable
+`mutation_receipts`, events, or logs. Owner recovery
 uses `rebind_client_origin` (`refresh_credential` or `replace_instance`, paired
 with one-time client redemption via `redeem_origin_credential`) and
 `redrive_origin_delivery` (repairing only the current authorized destination).

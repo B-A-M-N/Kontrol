@@ -464,8 +464,8 @@ export function createMutationReceiptStore(
   };
 }
 
-const SECRET_VALUE_PATTERN = /^(?:korig_|ktrf_|kxch_)/;
-const SECRET_KEY_PATTERN = /(?:token|secret|credential|exchange|invitation_?token|resume_?token)/i;
+const SECRET_VALUE_PATTERN = /(?:korig_|ktrf_|kxch_)/;
+const SECRET_KEY_PATTERN = /(?:token|secret|credential|exchange_?handle|exchange_?code|invitation_?token|resume_?token)/i;
 const ALLOWED_PUBLIC_META_KEYS = new Set<string>(["ui", "kontrol"]);
 
 /**

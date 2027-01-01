@@ -68,6 +68,9 @@ export type EventAppendOutcome =
  * and omits `undefined` properties (matching JSON round-trip semantics).
  */
 export function canonicalEventJson(value: unknown): string {
+  if (value instanceof Date) {
+    return JSON.stringify(value.toISOString());
+  }
   if (Array.isArray(value)) {
     return `[${value.map((entry) => (entry === undefined ? "null" : canonicalEventJson(entry))).join(",")}]`;
   }
@@ -414,6 +417,55 @@ export function createEventStore(
     const correlation = resolveWorkspaceCorrelation(input.sessionId, input.workspaceSessionId);
     const expectedWorkspace = correlation.workspaceSessionId ?? null;
     const expectedCanonicalPayload = canonicalEventJson(input.payload);
+
+    // Check the telemetry_ingress receipt namespace so one event ID can never
+    // produce two durable records across event_log and telemetry_ingress.
+    const existingIngress = database.sqlite.prepare(
+      `select session_id, workspace_session_id, type, payload_json, received_at
+         from telemetry_ingress
+        where event_id = ?`,
+    ).get(input.id) as {
+      session_id: string;
+      workspace_session_id?: string | null;
+      type: string;
+      payload_json: string;
+      received_at: string;
+    } | undefined;
+    if (existingIngress) {
+      let ingressPayload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(existingIngress.payload_json) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          ingressPayload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        ingressPayload = { raw: existingIngress.payload_json };
+      }
+      const existingEvent: EventStoreEvent = {
+        id: input.id,
+        seq: 0,
+        durable: true,
+        type: existingIngress.type,
+        sessionId: existingIngress.session_id,
+        workspaceSessionId: existingIngress.workspace_session_id ?? undefined,
+        payload: ingressPayload,
+        createdAt: existingIngress.received_at,
+      };
+      const mismatchFields: string[] = [];
+      if (existingIngress.type !== input.type) mismatchFields.push("type");
+      if (existingIngress.session_id !== input.sessionId) mismatchFields.push("sessionId");
+      if ((existingIngress.workspace_session_id ?? null) !== expectedWorkspace) mismatchFields.push("workspaceSessionId");
+      if (canonicalEventJson(ingressPayload) !== expectedCanonicalPayload) mismatchFields.push("payload");
+      if (mismatchFields.length > 0) {
+        return {
+          outcome: "identity_conflict",
+          event: existingEvent,
+          mismatchFields,
+          message: `Event ID "${input.id}" already exists in telemetry_ingress with conflicting ${mismatchFields.join(", ")} (existing type="${existingIngress.type}", sessionId="${existingIngress.session_id}").`,
+        };
+      }
+      return { outcome: "identical_replay", event: existingEvent };
+    }
 
     try {
       database.sqlite

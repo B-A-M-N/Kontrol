@@ -109,11 +109,36 @@ export interface PlannedAdmissionRouteInput {
  */
 export function parseIsoExpirationMs(value: string | null | undefined): number | null {
   if (typeof value !== "string" || value.trim().length === 0) return null;
-  // Require strict ISO-8601 UTC/offset date-time format so Date.parse quirks never slip through.
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value.trim())) {
+  const trimmed = value.trim();
+  // Require strict ISO-8601 UTC/offset date-time format and reject impossible
+  // calendar dates (e.g. 2026-02-30) that Date.parse would silently normalize.
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null;
+  // Verify exact calendar date validity without rollover (e.g. Feb 30 rolls to Mar 2).
+  const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() !== month - 1
+    || check.getUTCDate() !== day
+    || check.getUTCHours() !== hour
+    || check.getUTCMinutes() !== minute
+    || check.getUTCSeconds() !== second
+  ) {
     return null;
   }
-  const ms = Date.parse(value.trim());
+  if (match[7] !== "Z") {
+    const offH = Number(match[9]);
+    const offM = Number(match[10]);
+    if (offH > 23 || offM > 59) return null;
+  }
+  const ms = Date.parse(trimmed);
   return Number.isFinite(ms) ? ms : null;
 }
 
@@ -295,13 +320,15 @@ export function evaluateRecoveryEligibility(input: {
   }
   if (reservation.leaseExpiresAt) {
     const leaseMs = parseIsoExpirationMs(reservation.leaseExpiresAt);
-    if (leaseMs !== null && leaseMs > nowMs) {
+    if (leaseMs === null) return "quarantined";
+    if (leaseMs > nowMs) {
       return "live_owner";
     }
   }
   if (reservation.nextRetryAt) {
     const retryMs = parseIsoExpirationMs(reservation.nextRetryAt);
-    if (retryMs !== null && retryMs > nowMs) {
+    if (retryMs === null) return "quarantined";
+    if (retryMs > nowMs) {
       return "retry_deferred";
     }
   }
@@ -502,11 +529,11 @@ export function validateLiveRouteAgainstPlannedContract(params: {
   }
 
   // Verify reviewTarget compatibility with deliveryTransport (K166-07).
-  if (plan.reviewTarget === "webui" && plan.deliveryTransport !== "native_cdp") {
+  if (plan.reviewTarget === "webui" && plan.deliveryTransport !== "native_cdp" && plan.deliveryTransport !== "mcp_app") {
     return {
       ok: false,
       code: "admission_review_target_mismatch",
-      message: `reviewTarget "webui" requires deliveryTransport "native_cdp", got "${plan.deliveryTransport}".`,
+      message: `reviewTarget "webui" requires deliveryTransport "native_cdp" or "mcp_app", got "${plan.deliveryTransport}".`,
     };
   }
   if (plan.reviewTarget === "native_reviewer" && plan.deliveryTransport === "native_cdp") {
@@ -867,6 +894,14 @@ export function validateSessionAdmissionBinding(params: {
         ok: false,
         code: "admission_route_replaced",
         message: `Planned route ${plannedRoute.expectedRouteId} does not match session route ${liveRoute.id}.`,
+        quarantine: true,
+      };
+    }
+    if (plannedRoute.expectedRouteEpoch !== null && liveRoute.routeEpoch !== plannedRoute.expectedRouteEpoch) {
+      return {
+        ok: false,
+        code: "admission_route_epoch_mismatch",
+        message: `Planned route epoch ${plannedRoute.expectedRouteEpoch} does not match session route epoch ${liveRoute.routeEpoch}.`,
         quarantine: true,
       };
     }

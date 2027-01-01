@@ -437,6 +437,7 @@ export interface RepairQuarantinedAdmissionInput {
   reason: string;
   evidenceRefs: string[];
   mode: "revalidate_and_finalize" | "compensate_terminal" | "reopen_for_retry";
+  allowGlobalRecovery?: boolean;
   reviewRoutes?: ReviewRouteStore;
   reviewThreads?: ReviewThreadStore;
   eventStore?: EventStore;
@@ -524,6 +525,14 @@ export function repairQuarantinedAdmission(
     const res = store.get(input.reservationId);
     if (!res) {
       return { ok: false, code: "admission_not_found", message: `Admission reservation ${input.reservationId} not found.` };
+    }
+    if (!input.allowGlobalRecovery && res.ownerPrincipalId && input.actorPrincipalId.trim() !== res.ownerPrincipalId) {
+      return {
+        ok: false,
+        code: "repair_unauthorized_actor",
+        message: `Actor "${input.actorPrincipalId}" is not authorized to repair reservation ${res.id} owned by "${res.ownerPrincipalId}".`,
+        reservation: res,
+      };
     }
 
     if (input.mode === "reopen_for_retry") {
@@ -632,6 +641,16 @@ export function repairQuarantinedAdmission(
       }
       const latest = store.get(res.id)!;
       return { ok: true, reservation: latest, resumedOutboxCount: 0, envelope, deliveryRevision: latest.eventDeliveryRevision };
+    }
+
+    // `revalidate_and_finalize` must never finalize terminal compensated or cleanup_pending rows.
+    if (res.stage === "compensated" || res.stage === "cleanup_pending") {
+      return {
+        ok: false,
+        code: "repair_invalid_stage",
+        message: `Cannot revalidate_and_finalize reservation ${res.id} from stage "${res.stage}".`,
+        reservation: res,
+      };
     }
 
     // mode === "revalidate_and_finalize"

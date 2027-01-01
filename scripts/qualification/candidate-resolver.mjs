@@ -60,6 +60,13 @@ export function loadVerifiedCandidate(options = {}) {
       `Candidate build-meta.json missing at ${metaPath}`,
     );
   }
+  const realMetaPath = realpathSync(metaPath);
+  if (realMetaPath !== join(candidateDir, "build-meta.json")) {
+    throw new CandidateProvenanceError(
+      "candidate_meta_escape",
+      `Candidate build-meta.json symlink escapes candidate directory: ${realMetaPath}`,
+    );
+  }
 
   let metadata;
   try {

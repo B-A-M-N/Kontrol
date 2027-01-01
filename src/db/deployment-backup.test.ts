@@ -332,4 +332,51 @@ try {
   rmSync(walRace, { recursive: true, force: true });
 }
 console.log("deployment-backup: concurrent WAL reader snapshot & rollback preservation passed");
+
+// Backup temporary filename collision & retry regression (PR #5 Finding D):
+// 1. Pre-existing colliding temp file is NEVER overwritten or deleted; bounded
+//    retry advances to a fresh 128-bit nonce and publishes atomically.
+// 2. Exhausting collision retries fails closed without touching colliding files.
+const collisionDir = mkdtempSync(join(tmpdir(), "kontrol-db-nonce-collision-"));
+try {
+  const dbPath = createPreMigrationDatabase(collisionDir, LATEST_SCHEMA_VERSION - 1);
+  const sqlite = new Database(dbPath);
+  try {
+    const collidingNonce = "colliding_nonce_123456";
+    const collidingPath = join(collisionDir, `.b-${collidingNonce}.tmp`);
+    writeFileSync(collidingPath, "sentinel-other-worker-snapshot", { mode: 0o600 });
+
+    const nonces = [collidingNonce, "fresh_nonce_abcdef1234"];
+    let idx = 0;
+    const dest1 = join(collisionDir, "backup-retry-ok.bak");
+    createConsistentSqliteBackup(sqlite, dest1, LATEST_SCHEMA_VERSION - 1, {
+      nonceGenerator: () => nonces[idx++]!,
+      maxCollisionRetries: 4,
+    });
+    assert.equal(existsSync(dest1), true, "backup succeeds on fresh nonce after collision");
+    assert.equal(
+      (await import("node:fs")).readFileSync(collidingPath, "utf8"),
+      "sentinel-other-worker-snapshot",
+      "colliding temporary file owned by another attempt must NEVER be overwritten or unlinked",
+    );
+
+    // Exhausting collision retries fails closed cleanly.
+    const dest2 = join(collisionDir, "backup-retry-fail.bak");
+    assert.throws(
+      () =>
+        createConsistentSqliteBackup(sqlite, dest2, LATEST_SCHEMA_VERSION - 1, {
+          nonceGenerator: () => collidingNonce,
+          maxCollisionRetries: 3,
+        }),
+      /Failed to allocate unique temporary SQLite backup filename after 3 attempts/,
+    );
+    assert.equal(existsSync(dest2), false, "exhausted collision retries must not publish destination");
+    assert.equal(existsSync(collidingPath), true, "colliding file remains intact after failure");
+  } finally {
+    sqlite.close();
+  }
+} finally {
+  rmSync(collisionDir, { recursive: true, force: true });
+}
+console.log("deployment-backup: 128-bit temp nonce collision handling & preservation passed");
 console.log("deployment-backup.test.ts: all assertions passed");

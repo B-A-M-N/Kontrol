@@ -617,7 +617,8 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
         // Establish a verified server-owned origin for pre-v165 sessions lacking one.
         if (config.db && !originId) {
           const originStore = createMcpOriginStore(config.db);
-          const pairedPrincipal = producerPrincipalId?.trim() || session.principalId || session.submittedBy;
+          // Prefer durable session.principalId (never let unverified request string override an authenticated principal).
+          const pairedPrincipal = session.principalId || session.submittedBy || producerPrincipalId?.trim();
           const created = originStore.createOrigin({
             workspaceSessionId: session.workspaceSessionId,
             workSessionId,

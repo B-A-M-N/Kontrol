@@ -196,9 +196,7 @@ export async function runContinuationTick(
       //  - `legacy_unknown` without an ACP run quarantines once with an
       //    operator alert and zero retry spam.
       const effectiveTargetKind = cont.targetKind === "legacy_unknown"
-        ? (config.scheduledJobs?.getByWorkSessionId(cont.sessionId)?.dispatchTarget.kind === "peer_pull"
-            ? "peer_pull"
-            : "legacy_unknown")
+        ? "legacy_unknown"
         : cont.targetKind
           ?? (session.activeOriginId && !config.agentRegistry.getRunByWorkSessionId(cont.sessionId)
             ? "mcp_origin"

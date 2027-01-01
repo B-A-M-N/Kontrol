@@ -140,30 +140,57 @@ export function createConsistentSqliteBackup(
   sqlite: Database.Database,
   destinationPath: string,
   expectedSchemaVersion: number,
+  options?: { nonceGenerator?: () => string; maxCollisionRetries?: number },
 ): void {
   if (sqlite.inTransaction) {
     throw new Error("cannot capture consistent SQLite backup while a transaction is active on the source connection");
   }
-  mkdirSync(dirname(destinationPath), { recursive: true, mode: 0o700 });
-  // Keep temporary filename short inside the destination directory so SQLite's
-  // Windows VFS never crosses MAX_PATH (259 chars) on long deployment IDs.
-  const tempPath = join(dirname(destinationPath), `.bak-${randomBytes(4).toString("hex")}.tmp`);
-  try {
-    sqlite.prepare("VACUUM INTO ?").run(tempPath);
-    chmodSync(tempPath, 0o600);
-    // Verify the materialized snapshot before publishing (and close the
-    // read-only handle before renameSync so Windows never hits EBUSY).
-    verifyBackup(tempPath, expectedSchemaVersion, Number.MAX_SAFE_INTEGER);
-    renameSync(tempPath, destinationPath);
-    chmodSync(destinationPath, 0o600);
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) rmSync(tempPath, { force: true });
-    } catch {
-      // Best-effort cleanup of failed temporary snapshot.
+  const parentDir = dirname(destinationPath);
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  const maxAttempts = Math.max(1, options?.maxCollisionRetries ?? 8);
+  const nextNonce = options?.nonceGenerator ?? (() => randomBytes(16).toString("base64url"));
+
+  // Use a 128-bit cryptographic nonce in a compact filename (`.b-<22chars>.tmp`,
+  // 29 chars) so SQLite's Windows VFS stays well under MAX_PATH (259 chars) while
+  // bounding collision retries if a temporary path already exists.
+  let lastCollisionError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const nonce = nextNonce();
+    const tempPath = join(parentDir, `.b-${nonce}.tmp`);
+    if (existsSync(tempPath)) {
+      lastCollisionError = new Error(`Temporary backup path already exists: ${tempPath}`);
+      continue;
     }
-    throw error;
+    try {
+      sqlite.prepare("VACUUM INTO ?").run(tempPath);
+      chmodSync(tempPath, 0o600);
+      // Verify the materialized snapshot before publishing (and close the
+      // read-only handle before renameSync so Windows never hits EBUSY).
+      verifyBackup(tempPath, expectedSchemaVersion, Number.MAX_SAFE_INTEGER);
+      renameSync(tempPath, destinationPath);
+      chmodSync(destinationPath, 0o600);
+      return;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const isAlreadyExists = /output file already exists|EEXIST/i.test(msg);
+      if (isAlreadyExists) {
+        // Never unlink a colliding pre-existing file belonging to a concurrent backup attempt!
+        lastCollisionError = error;
+        continue;
+      }
+      try {
+        if (existsSync(tempPath)) rmSync(tempPath, { force: true });
+      } catch {
+        // Best-effort cleanup of failed temporary snapshot.
+      }
+      throw error;
+    }
   }
+  throw new Error(
+    `Failed to allocate unique temporary SQLite backup filename after ${maxAttempts} attempts: ${
+      lastCollisionError instanceof Error ? lastCollisionError.message : String(lastCollisionError)
+    }`,
+  );
 }
 
 /**

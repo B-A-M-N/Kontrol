@@ -318,13 +318,20 @@ export function createContinuationManager(
         .limit(1)
         .get();
     } else {
-      candidate = database.db
+      const candidates = database.db
         .select()
         .from(continuations)
         .where(and(eq(continuations.status, "pending"), isNull(continuations.migrationConflictGroup)))
         .orderBy(asc(continuations.createdAt))
-        .limit(1)
-        .get();
+        .limit(25)
+        .all();
+      candidate = candidates.find(
+        (row) =>
+          row.status === "pending"
+          && !row.migrationConflictGroup
+          && !isMigrationConflictBlocked(database, { sessionId: row.sessionId, continuationId: row.id })
+          && evaluateAdmissionExecutionEligibility(database, row.sessionId).allowed,
+      );
     }
     if (!candidate || candidate.status !== "pending") return null;
     // Corrective Review 95884e88 Item 2: Universal quarantine predicate —
@@ -409,9 +416,6 @@ export function createContinuationManager(
     let reaped = 0;
     for (const row of expired) {
       if (isMigrationConflictBlocked(database, { sessionId: row.sessionId, continuationId: row.id })) {
-        continue;
-      }
-      if (!evaluateAdmissionExecutionEligibility(database, row.sessionId).allowed) {
         continue;
       }
       hooks?.onBeforeUpdate?.(rowToContinuation(row));

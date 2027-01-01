@@ -148,12 +148,12 @@ export function compensateAdmissionReservation(input: CompensateAdmissionInput):
         };
       }
 
-      // 4. Verify origin (if supplied) belongs to reservation and session.
+      // 4. Verify origin (if supplied) belongs strictly to reservation and session.
       const targetOriginId = input.originId ?? res?.originId;
-      if (res && input.originId && res.originId && res.originId !== input.originId) {
+      if (res && input.originId && (!res.originId || res.originId !== input.originId)) {
         return {
           kind: "identity_mismatch" as const,
-          reason: `Origin ${input.originId} does not match reservation ${res.id} origin ${res.originId}.`,
+          reason: `Origin ${input.originId} does not match reservation ${res.id} origin ${res.originId ?? "none"}.`,
         };
       }
       if (targetOriginId) {

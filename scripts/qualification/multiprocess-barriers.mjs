@@ -73,7 +73,7 @@ function spawnUntilTag(candidateDir, childMode, args, tag = "READY_TO_KILL") {
     const child = spawn(
       process.execPath,
       [SELF_PATH, "--child", candidateDir, childMode, ...args],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      { env: scrubbedChildEnv(), stdio: ["ignore", "pipe", "pipe"] },
     );
     let stdout = "";
     let stderr = "";

@@ -122,6 +122,23 @@ async function startStagingServer({ port, cfgDir, stateDir, wsDir, wtDir, review
   child.stdout.on("data", (d) => { serverLogs += d.toString(); });
   child.stderr.on("data", (d) => { serverLogs += d.toString(); });
 
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await Promise.race([
+        new Promise((r) => child.once("exit", r)),
+        new Promise((r) => setTimeout(r, 8_000)),
+      ]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await Promise.race([
+          new Promise((r) => child.once("exit", r)),
+          new Promise((r) => setTimeout(r, 3_000)),
+        ]);
+      }
+    }
+  };
+
   const deadline = Date.now() + 60_000;
   let ready = false;
   while (Date.now() < deadline) {
@@ -129,31 +146,22 @@ async function startStagingServer({ port, cfgDir, stateDir, wsDir, wtDir, review
       throw new Error(`Candidate server exited early (${child.exitCode}): ${serverLogs}`);
     }
     try {
-      const r = await fetch(`${baseUrl}/core-readyz`);
+      const r = await fetch(`${baseUrl}/core-readyz`, { signal: AbortSignal.timeout(2_500) });
       if (r.ok) { ready = true; break; }
     } catch { /* retry */ }
     await new Promise((r) => setTimeout(r, 250));
   }
-  assert.equal(ready, true, `Candidate server failed to become ready: ${serverLogs}`);
+  if (!ready) {
+    await stop();
+    assert.equal(ready, true, `Candidate server failed to become ready: ${serverLogs}`);
+  }
 
   return {
     child,
     baseUrl,
     mcpUrl: `${baseUrl}/mcp`,
     logs: () => serverLogs,
-    stop: async () => {
-      if (child.exitCode === null) {
-        child.kill("SIGTERM");
-        await Promise.race([
-          new Promise((r) => child.once("exit", r)),
-          new Promise((r) => setTimeout(r, 8_000)),
-        ]);
-        if (child.exitCode === null) {
-          child.kill("SIGKILL");
-          await new Promise((r) => child.once("exit", r));
-        }
-      }
-    },
+    stop,
   };
 }
 

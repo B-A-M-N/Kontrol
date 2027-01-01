@@ -1,4 +1,4 @@
-import { planDispatchMission, dispatchQualificationGate, guardedRouteConflict, pinDispatchBaseline, verifyInitialDispatchSnapshot, assertInitialDispatchBoundary, pinReviewAuthority } from "./preflight.js";
+import { planDispatchMission, dispatchQualificationGate, guardedRouteConflict, pinDispatchBaseline, verifyInitialDispatchSnapshot, assertInitialDispatchBoundary, pinReviewAuthority, admissionEligibilityError } from "./preflight.js";
 import { createLeasedMissionState } from "../../mission-control/leased-state.js";
 import { attachMissionSupervisorTransport } from "../../mission-control/supervisor-transport.js";
 /**
@@ -186,7 +186,7 @@ export async function dispatchToRegisteredAgent(
       const current = config.workSessions.get(wsId);
       if (!current || current.workspaceSessionId !== workspaceSessionId) return "Dispatch session is no longer bound to this workspace.";
       const denied = requireWorkSessionMutation(config, wsId);
-      return denied?.content?.[0]?.text ?? workSessionDispatchBlockReason(current.status) ?? null;
+      return denied?.content?.[0]?.text ?? admissionEligibilityError(config, wsId) ?? workSessionDispatchBlockReason(current.status) ?? null;
     },
   });
   if (leaseError) {

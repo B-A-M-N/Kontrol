@@ -846,7 +846,21 @@ export function evaluateAdmissionExecutionEligibility(
 
     if (rows.length === 0) return { allowed: true };
 
+    const VALID_STAGES = new Set(["reserved", "route_created", "activated", "finalized", "compensated", "cleanup_pending"]);
+    const VALID_RECONCILE_STATES = new Set(["normal", "inconsistent", "quarantined", "resolved"]);
+
     for (const row of rows) {
+      if (
+        !VALID_STAGES.has(row.stage)
+        || (row.reconciliationState != null && !VALID_RECONCILE_STATES.has(row.reconciliationState))
+      ) {
+        return {
+          allowed: false,
+          reason: "admission_inconsistent",
+          reservationId: row.id,
+          detail: `Admission reservation ${row.id} has unrecognized persisted state (stage=${JSON.stringify(row.stage)}, reconciliationState=${JSON.stringify(row.reconciliationState ?? null)}); failing closed.`,
+        };
+      }
       if (row.reconciliationState === "inconsistent" || row.reconciliationState === "quarantined") {
         return {
           allowed: false,

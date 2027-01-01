@@ -173,6 +173,46 @@ export function enforceActiveOriginMutationAuthority(params: {
       candidateSessions.push(active);
     }
   }
+  // Resolve explicit origin or bound active session FIRST so terminal reviewed
+  // sessions (including `completed` and `failed_protocol`) are NEVER bypassed
+  // by the zero-live-session early return.
+  const TERMINAL_OR_NON_WRITABLE = new Set([
+    "approved",
+    "rejected",
+    "cancelled",
+    "failed",
+    "cancelling",
+    "completed",
+    "failed_protocol",
+  ]);
+  const reqCtx = currentMcpRequestContext();
+  const explicitOriginId = reqCtx?.presentedOriginId?.trim() || connectionContext.presentedOriginId?.trim();
+  let explicitTargetSession: import("../work-sessions/types.js").WorkSession | undefined;
+  if (explicitOriginId) {
+    const origRecord = createMcpOriginStore(db).getOrigin(explicitOriginId);
+    if (origRecord && origRecord.workspaceSessionId === workspaceId) {
+      explicitTargetSession = workSessions.get(origRecord.workSessionId);
+    }
+  }
+  if (!explicitTargetSession && activeWorkSessionId) {
+    const boundActive = workSessions.get(activeWorkSessionId);
+    if (
+      boundActive
+      && boundActive.workspaceSessionId === workspaceId
+      && Boolean(boundActive.activeOriginId ?? boundActive.authorOriginId)
+      && (boundActive.workflowMode === "kontrol_enforced" || boundActive.completionPolicy !== "agent_completion")
+    ) {
+      explicitTargetSession = boundActive;
+    }
+  }
+  if (explicitTargetSession && TERMINAL_OR_NON_WRITABLE.has(explicitTargetSession.status)) {
+    return {
+      ok: false,
+      code: "origin_session_not_writable",
+      message: `Work session ${explicitTargetSession.id} is ${explicitTargetSession.status} and cannot accept workspace mutations.`,
+    };
+  }
+
   // Corrective Review 95884e88 Item 4: Bind workspace editing strictly to the
   // owning reviewed MCP-origin session — NEVER guess by `order by updated_at desc`
   // when multiple active reviewed MCP-origin sessions coexist on the same workspace.
@@ -180,7 +220,7 @@ export function enforceActiveOriginMutationAuthority(params: {
     select id
       from work_sessions
      where workspace_session_id = ?
-       and status not in ('drafting', 'approved', 'rejected', 'cancelled', 'failed')
+       and status not in ('drafting', 'approved', 'rejected', 'cancelled', 'failed', 'completed', 'failed_protocol')
        and (active_origin_id is not null or author_origin_id is not null)
        and (workflow_mode = 'kontrol_enforced' or completion_policy != 'agent_completion')
      order by updated_at desc
@@ -198,15 +238,7 @@ export function enforceActiveOriginMutationAuthority(params: {
   // Resolve target session strictly:
   // 1. If the caller explicitly presented an originId (via header or connectionContext),
   //    bind to the exact session owning that origin (even if transferred/revoked -> fail closed!).
-  const reqCtx = currentMcpRequestContext();
-  const explicitOriginId = reqCtx?.presentedOriginId?.trim() || connectionContext.presentedOriginId?.trim();
-  let targetSession: import("../work-sessions/types.js").WorkSession | undefined;
-  if (explicitOriginId) {
-    const origRecord = createMcpOriginStore(db).getOrigin(explicitOriginId);
-    if (origRecord && origRecord.workspaceSessionId === workspaceId) {
-      targetSession = workSessions.get(origRecord.workSessionId);
-    }
-  }
+  let targetSession: import("../work-sessions/types.js").WorkSession | undefined = explicitTargetSession;
   // 2. Otherwise use activeWorkSessionId if it is one of the live reviewed sessions on this workspace.
   if (!targetSession && activeWorkSessionId) {
     const active = workSessions.get(activeWorkSessionId);
@@ -253,7 +285,7 @@ export function enforceActiveOriginMutationAuthority(params: {
   }
 
   // If the bound active session is terminal or no longer the live owner, refuse stale mutations.
-  if (["approved", "rejected", "cancelled", "failed", "cancelling"].includes(targetSession.status)) {
+  if (TERMINAL_OR_NON_WRITABLE.has(targetSession.status)) {
     return {
       ok: false,
       code: "origin_session_not_writable",

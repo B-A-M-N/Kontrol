@@ -135,6 +135,25 @@ async function startServer({ cfgDir, stateDir, wsDir, wtDir, reviewerSecret, sec
   let logs = "";
   child.stdout.on("data", (d) => { logs += d.toString(); });
   child.stderr.on("data", (d) => { logs += d.toString(); });
+  const stop = async (signal = "SIGTERM") => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill(signal);
+      await Promise.race([
+        new Promise((r) => child.once("exit", r)),
+        new Promise((r) => setTimeout(r, 5_000)),
+      ]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await Promise.race([
+          new Promise((r) => child.once("exit", r)),
+          new Promise((r) => setTimeout(r, 3_000)),
+        ]);
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        throw new Error(`Server child pid=${child.pid} survived SIGKILL timeout`);
+      }
+    }
+  };
   const deadline = Date.now() + 60_000;
   let ready = false;
   let lastStatus = "no_response";
@@ -151,27 +170,15 @@ async function startServer({ cfgDir, stateDir, wsDir, wtDir, reviewerSecret, sec
     }
     await new Promise((r) => setTimeout(r, 200));
   }
-  assert.equal(ready, true, `Server failed readiness (lastStatus=${lastStatus}): ${logs}`);
+  if (!ready) {
+    await stop("SIGKILL").catch(() => {});
+    assert.equal(ready, true, `Server failed readiness (lastStatus=${lastStatus}): ${logs}`);
+  }
   return {
     child,
     baseUrl,
     mcpUrl: `${baseUrl}/mcp`,
-    stop: async (signal = "SIGTERM") => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill(signal);
-        await Promise.race([
-          new Promise((r) => child.once("exit", r)),
-          new Promise((r) => setTimeout(r, 5_000)),
-        ]);
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
-          await Promise.race([
-            new Promise((r) => child.once("exit", r)),
-            new Promise((r) => setTimeout(r, 3_000)),
-          ]);
-        }
-      }
-    },
+    stop,
   };
 }
 

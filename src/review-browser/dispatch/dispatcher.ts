@@ -96,7 +96,7 @@ export function createReviewerTurnDispatcher(input: ReviewerTurnDispatcherInput)
   async function handle(event: DispatchOutboxEvent): Promise<void> {
     const eventClaim = claimOf(event);
     const messageId = typeof event.payload.messageId === "string" ? event.payload.messageId : event.aggregateId;
-    if (quarantineEventIfAdmissionIneligible(input, event, eventClaim)) return;
+    if (quarantineEventIfAdmissionIneligible(input, event, eventClaim, DISPATCH_LEASE_MS)) return;
     const profileId = typeof event.payload.profileId === "string" ? event.payload.profileId : undefined;
     let turnClaim: ReviewerJobClaim | undefined;
     let turnState: ActiveTurnState | undefined;

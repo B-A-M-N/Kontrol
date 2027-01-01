@@ -2909,11 +2909,17 @@ async function testGate11SourceAuditP1P2P3() {
         assert.throws(() => isMigrationConflictBlocked(badDb, { sessionId: "x" }), /continuation_migration_conflicts/, "P1-4: conflict guard throws on unknown schema");
         assert.throws(() => closeReviewAuthorityForTerminalSession(badDb, "x"), /terminal_cleanup_schema_unknown/, "P1-4: terminal cleanup throws on unknown schema");
 
-        // Positive control: explicitly known contiguous legacy ledger (< 165) IS tolerated!
+        // Positive control: explicitly known contiguous legacy ledger (< 165) IS tolerated
+        // ONLY when no v165/v166 physical tables remain in sqlite_master!
         badDb.sqlite.exec("create table kontrol_schema_migrations (version integer primary key, name text, applied_at text)");
         const insMig = badDb.sqlite.prepare("insert into kontrol_schema_migrations values (?, ?, '2026-12-01T00:00:00Z')");
         for (const m of migrationChain.filter((entry) => entry.version <= 164)) {
           insMig.run(m.version, m.name);
+        }
+        // Leftover v165 tables (e.g. mcp_client_origins) MUST keep the ledger "unknown" (downgrade fence).
+        assert.equal(resolveAppliedSchemaState(badDb, 165).kind, "unknown", "P1-4: v164 ledger with leftover v165 tables fails closed as unknown");
+        for (const v165Tbl of ["mcp_client_origins", "origin_return_inbox", "submission_origin_links", "origin_credential_exchanges", "origin_transfer_invitations"]) {
+          badDb.sqlite.exec(`drop table if exists ${v165Tbl}`);
         }
         assert.equal(resolveAppliedSchemaState(badDb, 165).kind, "known_legacy");
         assert.equal(isMigrationConflictBlocked(badDb, { sessionId: "x" }), false, "P1-4: known legacy <165 tolerates missing v165 table");

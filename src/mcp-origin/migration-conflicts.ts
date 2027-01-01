@@ -265,11 +265,16 @@ export function reconcileMigrationConflictGroup(
         };
       }
       const winnerStatus = String(winnerRow.status ?? "");
-      if (winnerStatus === "superseded" || winnerStatus === "completed") {
+      if (
+        winnerStatus === "superseded"
+        || winnerStatus === "completed"
+        || winnerStatus === "dispatched"
+        || winnerStatus === "reconciliation_required"
+      ) {
         return {
           ok: false as const,
           code: "winner_continuation_not_actionable",
-          message: `Winner continuation ${input.winnerContinuationId} is already ${winnerStatus}; use linked_replacement_verified or authorized_closure instead.`,
+          message: `Winner continuation ${input.winnerContinuationId} is ${winnerStatus} and cannot be promoted as a claimable winner; use linked_replacement_verified or authorized_closure instead.`,
         };
       }
       // Verify no OTHER clean continuation already owns this review_id.
