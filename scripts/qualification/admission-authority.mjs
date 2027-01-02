@@ -719,7 +719,10 @@ function seedActivatedDraft(f, opts = {}) {
       "NC-40/63: duplicate MaintenanceCoordinator startup prevented on same DB handle",
     );
 
-    await new Promise((r) => setTimeout(r, 150));
+    const passDeadline = Date.now() + 2_000;
+    while (passCount < 1 && Date.now() < passDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     await maint1.stop();
     assert.ok(passCount >= 1);
     assert.equal(f.resStore.get(d36.res.id).stage, "compensated", "NC-36: recurring maintenance automatically retried and closed cleanup_pending");

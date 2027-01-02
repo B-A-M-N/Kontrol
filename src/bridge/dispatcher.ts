@@ -195,8 +195,13 @@ export async function runContinuationTick(
       //  - `peer_pull` and `participant` NEVER fall through to ACP.
       //  - `legacy_unknown` without an ACP run quarantines once with an
       //    operator alert and zero retry spam.
+      // A legacy_unknown row is reclassified as peer_pull ONLY with positive
+      // scheduled-job evidence (peer_pull dispatch target); otherwise it stays
+      // quarantined. Never reclassified to ACP/MCP origin.
       const effectiveTargetKind = cont.targetKind === "legacy_unknown"
-        ? "legacy_unknown"
+        ? (config.scheduledJobs?.getByWorkSessionId(cont.sessionId)?.dispatchTarget.kind === "peer_pull"
+            ? "peer_pull"
+            : "legacy_unknown")
         : cont.targetKind
           ?? (session.activeOriginId && !config.agentRegistry.getRunByWorkSessionId(cont.sessionId)
             ? "mcp_origin"
